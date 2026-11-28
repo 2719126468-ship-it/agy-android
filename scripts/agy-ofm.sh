@@ -53,43 +53,40 @@ cmd_up() {
 
 cmd_url() {
   python3 - "$DF" "$LSPORT" <<'PY'
-import json,os,sys,urllib.request,ssl,glob
-df, lsp = sys.argv[1], sys.argv[2]
-# 发现文件名是 hub_<httpPort>.json，不是 https 端口
+import json, os, sys, urllib.request, glob
+df, https_port = sys.argv[1], sys.argv[2]
+
 cands = []
-for p in glob.glob(f"{df}/root/.gemini/antigravity/daemon/hub_*.json"):
+for f in glob.glob(f"{df}/root/.gemini/antigravity/daemon/hub_*.json"):
     try:
-        d = json.load(open(p))
+        d = json.load(open(f))
     except Exception:
         continue
-    if str(d.get("httpsPort")) == str(lsp):
-        cands.append((os.path.getmtime(p), d))
+    if str(d.get("httpsPort")) == str(https_port):
+        cands.append((os.path.getmtime(f), d))
 if not cands:
-    print("!! 没找到 httpsPort=%s 的发现文件" % lsp); raise SystemExit(1)
+    print("!! 没找到 httpsPort=%s 的发现文件" % https_port)
+    raise SystemExit(1)
+
 d = max(cands, key=lambda x: x[0])[1]
 http_port, csrf = d["httpPort"], d["csrfToken"]
-ctx = ssl._create_unverified_context()
-req = urllib.request.Request(f"http://127.0.0.1:{http_port}/auth/mint", data=b"{}", method="POST",
-    headers={"Content-Type":"application/json","x-codeium-csrf-token":csrf})
+
+# 注意：认证必须带 Origin，否则 /auth 返回 Forbidden Origin
+req = urllib.request.Request(
+    f"http://127.0.0.1:{http_port}/auth/mint", data=b"{}", method="POST",
+    headers={"Content-Type": "application/json",
+             "x-codeium-csrf-token": csrf,
+             "Origin": f"http://127.0.0.1:{http_port}"})
 tok = json.load(urllib.request.urlopen(req, timeout=10))["bootstrapToken"]
+
 print()
-print("  Web UI : https://127.0.0.1:%s/#t=%s" % (lsp, tok))
-print("  HTTP   : http://127.0.0.1:%s/" % http_port)
-print("  CSRF   : %s" % csrf)
-print("  上游   : http://127.0.0.1:18950 -> our-free-model")
+print("  浏览器 / WebView 打开这个（HTTP，不会有证书告警）：")
+print("    http://127.0.0.1:%s/#t=%s" % (http_port, tok))
+print()
+print("  HTTPS（自签证书，只给 gRPC 用，浏览器会拦）：")
+print("    https://127.0.0.1:%s/" % https_port)
+print("  CSRF: %s" % csrf)
 PY
-}
-
-cmd_down() {
-  pkill -f "opt/agy/language_server" 2>/dev/null
-  pkill -f ofm_gateway_proxy.py 2>/dev/null
-  echo "[ok] 已停"
-}
-
-cmd_status() {
-  pgrep -f ofm_gateway_proxy.py >/dev/null && echo "代理: 运行中 ($GW)" || echo "代理: 停"
-  pgrep -f "opt/agy/language_server" >/dev/null && echo "LS  : 运行中" || echo "LS  : 停"
-  cmd_url 2>/dev/null
 }
 
 cmd_official() {
