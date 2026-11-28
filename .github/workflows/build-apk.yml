@@ -189,7 +189,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: agy-cli
-          path: out/agy
+          path: out/bin
           retention-days: 3
 
   # ───────────────────────────────────────────────
