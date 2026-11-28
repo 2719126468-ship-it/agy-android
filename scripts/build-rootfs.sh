@@ -147,15 +147,22 @@ print("  解包 %d 个，失败 %d 个" % (ok, fail))
 PY
 
 echo "==> 4/5 系统文件 + 精简"
-[ -s "$ROOTFS/etc/passwd" ] || cat > "$ROOTFS/etc/passwd" <<'PW'
-root:x:0:0:root:/root:/bin/bash
-daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
-bin:x:2:2:bin:/bin:/usr/sbin/nologin
-sys:x:3:3:sys:/dev:/usr/sbin/nologin
-sync:x:4:65534:sync:/bin:/bin/sync
-nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
-PW
-[ -s "$ROOTFS/etc/group" ] || printf "root:x:0:\ndaemon:x:1:\nbin:x:2:\nsys:x:3:\nadm:x:4:\ntty:x:5:\ndisk:x:6:\nnogroup:x:65534:\n" > "$ROOTFS/etc/group"
+if [ ! -s "$ROOTFS/etc/passwd" ]; then
+  printf '%s\n' \
+    'root:x:0:0:root:/root:/bin/bash' \
+    'daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin' \
+    'bin:x:2:2:bin:/bin:/usr/sbin/nologin' \
+    'sys:x:3:3:sys:/dev:/usr/sbin/nologin' \
+    'sync:x:4:65534:sync:/bin:/bin/sync' \
+    'nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin' \
+    > "$ROOTFS/etc/passwd"
+fi
+if [ ! -s "$ROOTFS/etc/group" ]; then
+  printf '%s\n' \
+    'root:x:0:' 'daemon:x:1:' 'bin:x:2:' 'sys:x:3:' \
+    'adm:x:4:' 'tty:x:5:' 'disk:x:6:' 'nogroup:x:65534:' \
+    > "$ROOTFS/etc/group"
+fi
 echo "agy" > "$ROOTFS/etc/hostname"
 printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > "$ROOTFS/etc/resolv.conf"
 printf "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost\n" > "$ROOTFS/etc/hosts"
