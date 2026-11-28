@@ -9,3 +9,4 @@ android/debug.keystore
 *.apk
 out/
 .ofm-*.log
+dist/

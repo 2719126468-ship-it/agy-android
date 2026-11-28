@@ -50,9 +50,10 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
-    // rootfs.tar.xz ~180MB，必须关掉压缩否则构建时 OOM
+    // rootfs 是 gzip 流但叫 .img（避开 aapt2 对 .gz 的自动 gunzip）；
+    // 已经压过一次，再让 aapt 压一次既慢又没收益。
     aaptOptions {
-        noCompress 'gz', 'tar.gz'
+        noCompress 'img'
     }
 
     packagingOptions {

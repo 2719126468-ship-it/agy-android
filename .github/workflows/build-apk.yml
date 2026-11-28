@@ -228,7 +228,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p android/app/src/main/assets
-          cp in/rootfs/rootfs.tar.gz android/app/src/main/assets/rootfs.tar.gz
+          # aapt2 会自动 gunzip 掉 .gz 后缀的 asset（变成 rootfs.tar、膨胀到 271MB），
+          # Java 侧就拿不到 gzip 流了。用 .img 后缀存 gzip 内容，绕开这条规则。
+          cp in/rootfs/rootfs.tar.gz android/app/src/main/assets/rootfs.img
 
           # 主路线：官方 language_server（PRoot 内可直接跑）+ 本地网关壳
           LS=$(find in/agy -type f -name 'language_server' | head -1 || true)

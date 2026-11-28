@@ -26,6 +26,15 @@ public final class RuntimeInstaller {
     private static final String TAG = "agy";
     private static final String MARKER = ".rootfs-ok";
 
+    /**
+     * rootfs 在 assets 里的名字。
+     *
+     * 为什么不叫 rootfs.tar.gz：aapt2 会把 .gz 后缀的 asset 自动 gunzip，
+     * 打包后变成 assets/rootfs.tar 且解压成 271MB，Java 侧 open 原名直接 FileNotFound。
+     * 用 .img 后缀，内容和 gzip 流不变，名字不会被改写。
+     */
+    private static final String ASSET = "rootfs.img";
+
     public interface Progress {
         void on(String message);
     }
@@ -38,6 +47,12 @@ public final class RuntimeInstaller {
 
     /** @return true 表示这次真的解了（首次或版本变化）。 */
     public static boolean ensureRootfs(Context ctx, Progress p) throws IOException {
+        if (!hasAsset(ctx, ASSET)) {
+            throw new IOException("安装包不完整：assets 里没有 " + ASSET
+                    + "\n实际内容：" + listAssets(ctx)
+                    + "\n请装带语言的版本（重新下载 APK 或重新构建）");
+        }
+
         File dir = rootfsDir(ctx);
         File marker = new File(dir, MARKER);
         if (marker.exists()) {
@@ -52,10 +67,10 @@ public final class RuntimeInstaller {
         }
 
         p.on("首次启动：正在解压运行环境…");
-        long total = assetSize(ctx, "rootfs.tar.gz");
+        long total = assetSize(ctx, ASSET);
         long done = 0;
 
-        try (InputStream raw = ctx.getAssets().open("rootfs.tar.gz");
+        try (InputStream raw = ctx.getAssets().open(ASSET);
              InputStream gz = new GZIPInputStream(raw, 1 << 16)) {
             TarExtractor ex = new TarExtractor(tmp);
             byte[] buf = new byte[1 << 16];
@@ -90,11 +105,41 @@ public final class RuntimeInstaller {
         return true;
     }
 
-    private static long assetSize(Context ctx, String name) {
+    /**
+     * assets 里这个文件有多大（用于算进度百分比）。
+     *
+     * 注意：AssetManager.open() 在没有这个文件时抛 FileNotFoundException，
+     * 之前这里 catch 掉返回 0，结果打包装错名字时进度条永远是 0%，
+     * 真正的错误被吞成一句 "启动失败：rootfs.tar.gz"。现在直接抛出去。
+     */
+    private static long assetSize(Context ctx, String name) throws IOException {
         try (InputStream in = ctx.getAssets().open(name)) {
-            return in.available();
-        } catch (Exception e) {
-            return 0;
+            return Math.max(in.available(), 0);
+        }
+    }
+
+    /** assets 里到底有没有这个文件。给启动失败时的诊断用。 */
+    static boolean hasAsset(Context ctx, String name) {
+        try (InputStream in = ctx.getAssets().open(name)) {
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /** 列出 assets 顶层名字，写进错误信息方便核对。 */
+    static String listAssets(Context ctx) {
+        try {
+            String[] names = ctx.getAssets().list("");
+            if (names == null || names.length == 0) return "(空)";
+            StringBuilder b = new StringBuilder();
+            for (String n : names) {
+                if (b.length() > 0) b.append(", ");
+                b.append(n);
+            }
+            return b.toString();
+        } catch (IOException e) {
+            return "(读取失败: " + e.getMessage() + ")";
         }
     }
 
