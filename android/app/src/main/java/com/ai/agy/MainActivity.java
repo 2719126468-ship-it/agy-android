@@ -58,6 +58,46 @@ public class MainActivity extends Activity {
     private final java.util.ArrayDeque<String> jsErrors =
             new java.util.ArrayDeque<String>();
 
+    /**
+     * 让 LS 的 Web UI 说中文。
+     *
+     * agy 的界面是 VSCode 那套 i18n：语言来自全局对象
+     *   VSCODE_NLS_CONFIG = {"locale":"zh-cn","resolvedLanguage":"zh-cn"}
+     * main.js 里的判定是
+     *   if (typeof kg === "object") { ... eg = JSON.parse(a).resolvedLanguage || "en" }
+     *   else { ...; eg = "en" }
+     * kg 是 process.env —— 浏览器里不是对象，所以永远落到 "en"，界面锁死英文，
+     * 而且客户端本身没有语言切换入口（EGE Settings 里也没有这一项）。
+     *
+     * 所以在页面脚本执行前把这个全局塞进去。同时给 navigator.language 造一份
+     * 一致的值，避免前端别处读到的语言和 NLS 配置打架。
+     */
+    /** 中文翻译层脚本（assets/agy-zh.js），首次用时读入并缓存。 */
+    private String zhScript;
+
+    private String zhScript() {
+        if (zhScript != null) return zhScript;
+        try (java.io.InputStream in = getAssets().open("agy-zh.js")) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            zhScript = out.toString("UTF-8");
+        } catch (Exception e) {
+            Log.w(TAG, "agy-zh.js missing: " + e);
+            zhScript = "";
+        }
+        return zhScript;
+    }
+
+    private static final String NLS_SETUP_JS =
+            "(function(){try{"
+            + "var cfg={locale:'zh-cn',resolvedLanguage:'zh-cn',availableLanguages:[{locale:'en',languageName:'English',localizedLanguageName:'English'},{locale:'zh-cn',languageName:'Chinese',localizedLanguageName:'中文(简体)'}],defaultLanguage:true};"
+            + "window.VSCODE_NLS_CONFIG=JSON.stringify(cfg);"
+            + "try{Object.defineProperty(navigator,'language',{get:function(){return 'zh-CN'},configurable:true});}catch(e){}"
+            + "try{Object.defineProperty(navigator,'languages',{get:function(){return ['zh-CN','zh','en']},configurable:true});}catch(e){}"
+            + "}catch(e){}})()";
+
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle saved) {
@@ -82,7 +122,25 @@ public class MainActivity extends Activity {
             s.setForceDark(WebSettings.FORCE_DARK_OFF);
         }
         web.setBackgroundColor(SplashView.BG);
+        // Accept-Language 决定 LS 的本地化资源挑哪个语言包（日期/数字格式、
+        // 部分 UI 文案走它，和 VSCODE_NLS_CONFIG 是两条独立通道，都要给）。
+        web.getSettings().setAcceptLanguage("zh-CN,zh;q=0.9,en;q=0.5");
         web.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
+                super.onPageStarted(v, url, favicon);
+                // 中文界面：onPageStarted 早于页面脚本执行，这里注入
+                // VSCODE_NLS_CONFIG，main.js 读到的就是 zh-cn。
+                v.evaluateJavascript(NLS_SETUP_JS, null);
+                // agy 前端本身没有中文文案（main.js 里 zh-cn 出现 0 次），
+                // 所以再挂一层运行时翻译：MutationObserver 盯着 DOM，
+                // 把已知的英文 UI 文案换成中文，跳过 code/pre/输入框。
+                String zh = zhScript();
+                if (!zh.isEmpty()) {
+                    v.evaluateJavascript(zh, null);
+                }
+            }
+
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
                 Uri u = r.getUrl();
@@ -114,6 +172,17 @@ public class MainActivity extends Activity {
             }
         });
 
+        // ── 中文界面 ──────────────────────────────────────────────────────
+        // LS 的 Web UI 是 VSCode 那一套 i18n：语言取自
+        //   globalThis.VSCODE_NLS_CONFIG = {"locale":"zh-cn","resolvedLanguage":"zh-cn"}
+        // main.js 里那段是
+        //   if (typeof kg === "object") { ... eg = JSON.parse(a).resolvedLanguage || "en" }
+        //   else ... eg = "en"        ← kg 就是 process.env
+        // WebView 里没有进程环境，kg 不是对象，于是永远落到 "en"，界面锁死英文。
+        // 这里在文档开始前先把这个全局塞进去，bundle 读到的就是 zh-cn。
+        //
+        // 另外 Accept-Language 也换成 zh-CN：LS 的部分本地化资源
+        // （日期/数字格式、以及按 Accept-Language 选的语言包）走的是它。
         splash = new SplashView(this);
 
         root.addView(web, new FrameLayout.LayoutParams(-1, -1));
