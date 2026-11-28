@@ -8,7 +8,10 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        // Maven Central 偶发 429（Runner 共享出口被限流），
+        // 加 Google 镜像兜底；两个源都失败时 Gradle 会重试。
         google()
+        maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
         mavenCentral()
     }
 }
