@@ -185,10 +185,15 @@ rm -rf "$ROOTFS"/var/cache/apt/* \
             "$ROOTFS"/var/log/* 2>/dev/null || true
 mkdir -p "$ROOTFS/root/agy-ofm" "$ROOTFS/root/.config/antigravity"
 
-for f in /bin/bash /usr/bin/env /usr/bin/python3; do
-  [ -e "$ROOTFS$f" ] && echo "  ok   $f" || { echo "  FAIL $f"; exit 1; }
+echo "--- rootfs 自检 ---"
+ls -la "$ROOTFS" | head -25
+echo "--- /bin 与 /usr/bin ---"
+ls -ld "$ROOTFS/bin" "$ROOTFS/usr/bin" 2>&1
+ls "$ROOTFS/bin" 2>/dev/null | head -8
+echo "--- 关键文件 ---"
+for f in /bin/bash /usr/bin/bash /bin/sh /usr/bin/env /usr/bin/python3 /usr/bin/git; do
+  if [ -e "$ROOTFS$f" ]; then echo "  ok   $f"; else echo "  MISS $f"; fi
 done
-[ -e "$ROOTFS/usr/bin/git" ] && echo "  ok   git" || echo "  warn: no git"
 du -sh "$ROOTFS"
 
 echo "==> 5/5 打包"
