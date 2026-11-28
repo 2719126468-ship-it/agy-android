@@ -300,3 +300,41 @@ jobs:
           name: agy-android-apk
           path: out/*.apk
           retention-days: 14
+
+      # 发行版：把 APK 挂到 GitHub Release，手机上直接点链接下载，
+      # 不用 gh CLI、不用 token，也不用等 artifact 那条慢通道。
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VER="${{ needs.agy.outputs.version }}"
+          TAG="agy-${VER}-r${{ github.run_number }}"
+          APK=$(ls out/*.apk | head -1)
+          SHA=$(sha256sum "$APK" | cut -d" " -f1)
+          SIZE=$(stat -c %s "$APK")
+
+          {
+            echo "## agy-android ${VER}"
+            echo ""
+            echo "- language_server: `${VER}`"
+            echo "- APK: `$(basename "$APK")` ($(( SIZE / 1024 / 1024 )) MB)"
+            echo "- SHA256: `${SHA}`"
+            echo ""
+            echo "### 装完第一次打开"
+            echo ""
+            echo "1. 允许「所有文件访问权限」（agent 要读写 /sdcard 项目）"
+            echo "2. 等首屏从「解压运行环境」走到界面（约 1-2 分钟）"
+            echo "3. 界面就是 agy 桌面版那一份，走本机 HTTP 端口，不会有证书告警"
+            echo ""
+            echo "### 模型"
+            echo ""
+            echo "- Termux 里跑着 our-free-model（127.0.0.1:18901）时自动走免费模型网关"
+            echo "- 没跑时自动回落官方账号模式，模型列表是完整 Gemini"
+          } > notes.md
+
+          gh release create "$TAG" "$APK" \
+            --title "agy-android ${VER}" \
+            --notes-file notes.md \
+            --latest
