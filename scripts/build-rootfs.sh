@@ -151,6 +151,9 @@ print("  解包 %d 个，失败 %d 个" % (ok, fail))
 PY
 
 echo "==> 4/5 系统文件 + 精简"
+# 上面 dpkg-deb -x 是 sudo 跑的，文件又变回 root 拥有；这里再交还一次，
+# 否则后面 echo > "$ROOTFS/etc/xxx" 全部 Permission denied。
+sudo chown -R "$(id -u):$(id -g)" "$ROOTFS"
 if [ ! -s "$ROOTFS/etc/passwd" ]; then
   printf '%s\n' \
     'root:x:0:0:root:/root:/bin/bash' \
