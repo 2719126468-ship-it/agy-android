@@ -871,17 +871,61 @@ APK 侧对应加了自诊断：8 秒后 `evaluateJavascript` 探 `#root.childEle
 空就把 UA、内核主版本、最近 5 条 console.error 摊在错误层上，并直接点明
 "内核 < 98"。
 
-### 第 9 层：python3 缺 libexpat.so.1（不会让 APK 崩，但会让网关模式静默失效）
+### 第 9 层：python3 缺 libexpat.so.1 —— 真因是 merge_dir 浅搬，不是包没装
+
+第一反应是"build-rootfs.sh 的 want 列表里没有 libexpat1"，加了包还是 MISS。
+查 dpkg-deb -c 才知道坑在别处：
 
 ```
-python3.11 的 DT_NEEDED: libexpat.so.1
-rootfs 里只有:           libexpatw.so.1  (w 变体，不能顶替)
--> python3: error while loading shared libraries: libexpat.so.1
+libexpat1_2.5.0-1+deb12u2_arm64.deb:
+  ./lib/aarch64-linux-gnu/libexpat.so.1   -> libexpat.so.1.8.10   <- 真正的运行时库在这
+  ./usr/lib/aarch64-linux-gnu/libexpatw.so.1                     <- w 变体，不能顶替
 ```
 
-`ofm_gateway_proxy.py` 就是 python 写的，所以 `GW_OK` 恒 0，永远退回官方账号模式。
-build-rootfs.sh 的 `want` 列表补 `libexpat1 libffi8 zlib1g libssl3`，并在自检里加
-关键 so 的存在性检查。
+而 `merge_dir` 只做 `maxdepth=1` 的浅搬运：
+
+```bash
+( cd "$ROOTFS/$d" && find . -mindepth 1 -maxdepth 1 )   # 只到第一层
+  if [ -e "$ROOTFS/usr/$d/$item" ]; then : # usr 里已有，丢弃旧目录里这份
+```
+
+看到 `usr/lib/aarch64-linux-gnu` 已存在，就把整个 `lib/aarch64-linux-gnu`
+当成"重复" `rm -rf` 掉 —— `libexpat.so.1` 就这么没了。
+
+后果：python3.11 一跑就是
+```
+error while loading shared libraries: libexpat.so.1
+```
+不会让 APK 崩，只会让 `ofm_gateway_proxy.py` 起不来，于是 `GW_OK` 恒 0，
+**静默**退回官方账号模式。这种"降级但不出错"的失败最难发现。
+
+修法：`merge_dir` 里拆出递归的 `merge_tree`——两边都是真目录就继续往下合，
+只有一边有就搬过去，两边都有则 usr 优先。
+
+CI 自检本来就打印了 `MISS libexpat.so.1`，但那一行只是 `echo`，没让 job 失败，
+所以 r23 带着这个洞出了包。**自检发现 MISS 必须 exit 1**，否则等于没检查。
+
+### 这轮踩到的"验证不等于验证"
+
+| 看起来验证了 | 实际验证了什么 | 漏了什么 |
+|---|---|---|
+| §5.8「用 r22 真实包验证」 | Termux 里用 GNU tar 解 | **从没走过 TarExtractor** |
+| §5.9「LS --stamp 有输出」 | 二进制能跑 | 没跑过 APK 的 proot 参数 |
+| CI「关键 so 自检」 | 打印了 MISS | 没失败，包照样发 |
+
+唯一可靠的验证方式（记下来，以后照抄）：
+
+```bash
+# 1. 从 release APK 里抽 assets 和 lib
+unzip -o -q agy-rNN.apk 'assets/*' 'lib/*'
+# 2. 用项目自己的 TarExtractor 解包（去掉 package 行 + 4 行 Main）
+javac TarExtractor.java Main.java && java -cp . Main assets/rootfs.img /tmp/r
+# 3. 用 APK 里那份 libproot.so 起
+env -i LD_LIBRARY_PATH=lib/arm64-v8a PROOT_LOADER=lib/arm64-v8a/libproot-loader.so \
+  lib/arm64-v8a/libproot.so -0 --rootfs=. --cwd=/root /bin/bash -lc 'echo BOOT_OK'
+```
+
+这套跑通 = 真机能跑通；这套没跑 = 什么都没验证。
 
 ### 这轮加的诊断（下次不用再猜）
 

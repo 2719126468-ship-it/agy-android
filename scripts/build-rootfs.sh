@@ -204,9 +204,17 @@ done
 # 关键 so 必须能解析（缺一个，PRoot 里对应程序就是 "error while loading
 # shared libraries"，而这条错误不会让 APK 崩，只会静默降级，很难发现）。
 echo "--- 关键 so ---"
+missing_so=0
 for so in libc.so.6 ld-linux-aarch64.so.1 libexpat.so.1 libz.so.1 libssl.so.3; do
-  if [ -e "$ROOTFS/usr/lib/aarch64-linux-gnu/$so" ]; then echo "  ok   $so"; else echo "  MISS $so"; fi
+  if [ -e "$ROOTFS/usr/lib/aarch64-linux-gnu/$so" ]; then
+    echo "  ok   $so"
+  else
+    echo "  MISS $so"
+    missing_so=1
+  fi
 done
+# 这里必须硬失败。r23 就是打印了 MISS 却继续出包，带上了一个 python 起不来的 rootfs。
+[ "$missing_so" = 0 ] || { echo "FATAL: 关键共享库缺失，打出来的 rootfs 会有程序静默跑不起来"; exit 1; }
 du -sh "$ROOTFS"
 
 echo "==> 4.5/5 补 usrmerge 链接（关键）"
