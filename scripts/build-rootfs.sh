@@ -1,18 +1,13 @@
 #!/usr/bin/env bash
 # build-rootfs.sh —— 在 x86_64 CI 上产出 aarch64 Debian rootfs.tar.gz
 #
-# 为什么不用普通 debootstrap：
-#   它第二段要 chroot 进 arm64 rootfs 跑每个包的 postinst，靠 qemu binfmt。
-#   容器化 Runner 里注册常失败，报错只有 "exit code 1"，日志看不出原因。
+# 三层事实：
+#   1. debootstrap 第二段要 chroot 跑 arm64 postinst -> 靠 qemu binfmt，容器 CI 里常失败
+#   2. debootstrap --foreign 只解 base，--include 的包不装
+#   3. 宿主 apt-get update 加了 arm64 架构会因为 Ubuntu 源没有 arm64 索引而 exit 100
 #
-# 为什么 --foreign 还不够：
-#   --foreign 到 "Extract" 阶段就停，只解 base 包，--include 列的包不装。
-#   所以：先用 --foreign 拿到能用的 bash/dpkg，再自己补依赖。
-#
-# 补依赖的办法（全程不执行任何 aarch64 二进制）：
-#   在 x86_64 宿主上 dpkg --add-architecture arm64 + apt-get download，
-#   apt 负责递归解析依赖，下完逐个 dpkg-deb -x 解到 rootfs。
-#   postinst 不跑，但 PRoot 场景不需要——我们只要文件在、能 exec。
+# 所以走最笨但最稳的办法：**自己读 Packages 索引，手写依赖闭包，逐个 dpkg-deb -x**。
+# dpkg-deb 只解压不执行，x86_64 上拆 arm64 deb 完全没问题。
 #
 # 用法：build-rootfs.sh <输出目录> [minimal|full]
 set -euo pipefail
@@ -22,55 +17,136 @@ VARIANT=${2:-minimal}
 WORK=$(mktemp -d)
 ROOTFS="$OUT/rootfs"
 MIRROR=${DEBIAN_MIRROR:-https://deb.debian.org/debian}
+SUITE=bookworm
 
-echo "==> 1/6 debootstrap --foreign（只解 base，不 chroot）"
+echo "==> 1/5 debootstrap --foreign（拿到可用的 base）"
 rm -rf "$ROOTFS"
 mkdir -p "$ROOTFS"
 sudo debootstrap --foreign --arch=arm64 --variant=minbase \
-  bookworm "$ROOTFS" "$MIRROR"
-
-echo "==> 2/6 校验 base 解包"
+  "$SUITE" "$ROOTFS" "$MIRROR"
 for f in /bin/bash /bin/sh /usr/bin/dpkg; do
-  [ -e "$ROOTFS$f" ] || { echo "  MISS $f（debootstrap 没解全）"; exit 1; }
-  echo "  ok   $f"
+  [ -e "$ROOTFS$f" ] || { echo "  MISS $f"; exit 1; }
 done
+echo "  base ok"
 
-echo "==> 3/6 在宿主上解析并下载 arm64 依赖"
-sudo dpkg --add-architecture arm64
-sudo apt-get update -qq
-
-# agent 真正会用到的；full 再加编译链
-WANT="python3 git curl ca-certificates openssl procps less unzip wget jq"
-if [ "$VARIANT" = "full" ]; then
-  WANT="$WANT build-essential clang lld cmake pkg-config libssl-dev rustc cargo nodejs npm"
-fi
-
-# apt-cache depends --recurse 拿全依赖闭包；:arm64 强制 arm64 架构
-PKGS=""
-for p in $WANT; do
-  PKGS="$PKGS $(apt-cache depends --recurse --no-recommends --no-suggests \
-          --no-conflicts --no-breaks --no-replaces --no-enhances \
-          "${p}:arm64" 2>/dev/null | grep -E "^[a-zA-Z0-9]" | sed "s/$/:arm64/" | sort -u | tr "\n" " ")"
+echo "==> 2/5 下载 Packages 索引"
+for comp in main; do
+  curl -fsSL --retry 3 "$MIRROR/dists/$SUITE/$comp/binary-arm64/Packages.xz" -o "$WORK/P-$comp.xz" || \
+  curl -fsSL --retry 3 "$MIRROR/dists/$SUITE/$comp/binary-arm64/Packages.gz" -o "$WORK/P-$comp.gz"
 done
-PKGS=$(printf "%s\n" $PKGS | sort -u | tr "\n" " ")
-echo "  依赖包数量: $(printf "%s\n" $PKGS | wc -l)"
+xz -dc "$WORK/P-main.xz" > "$WORK/Packages" 2>/dev/null || gunzip -c "$WORK/P-main.gz" > "$WORK/Packages"
+echo "  $(grep -c "^Package:" "$WORK/Packages") 个包"
 
-mkdir -p "$WORK/debs"
-cd "$WORK/debs"
-# apt-get download 会在当前目录放 .deb；单包失败不致命
-apt-get download $PKGS 2>&1 | grep -vE "^Get:|^Fetched|^Selecting" | head -20 || true
-echo "  下载到 $(ls -1 *.deb 2>/dev/null | wc -l) 个 deb"
+echo "==> 3/5 手写依赖闭包 + 逐个解包"
+export WORK ROOTFS MIRROR
+python3 - "$VARIANT" <<'PY'
+import os, re, subprocess, sys
 
-echo "==> 4/6 dpkg-deb -x 逐个解包（不执行 postinst）"
-n=0
-for d in *.deb; do
-  [ -e "$d" ] || continue
-  dpkg-deb -x "$d" "$ROOTFS" && n=$((n+1)) || echo "  warn: $d extract failed"
-done
-echo "  解包 $n 个"
+work = os.environ["WORK"]
+rootfs = os.environ["ROOTFS"]
+mirror = os.environ["MIRROR"]
+variant = sys.argv[1]
 
-echo "==> 5/6 系统文件 + 精简"
-# postinst 没跑，这些得手写
+# 解析 Packages 索引：包名 -> (Filename, Depends, Pre-Depends)
+pkgs = {}
+cur = {}
+for line in open(os.path.join(work, "Packages"), encoding="utf-8", errors="replace"):
+    line = line.rstrip("\n")
+    if not line:
+        if cur.get("Package"):
+            pkgs[cur["Package"]] = cur
+        cur = {}
+        continue
+    if line[0] in " \t":
+        continue
+    if ":" in line:
+        k, _, v = line.partition(":")
+        cur[k.strip()] = v.strip()
+if cur.get("Package"):
+    pkgs[cur["Package"]] = cur
+
+want = ["python3", "git", "curl", "ca-certificates", "openssl",
+        "procps", "less", "unzip", "wget", "jq"]
+if variant == "full":
+    want += ["build-essential", "clang", "lld", "cmake", "pkg-config",
+             "libssl-dev", "rustc", "cargo", "nodejs", "npm"]
+
+def parse_dep(s):
+    """从 "a (>= 1), b | c, d:any" 里取候选包名列表的列表"""
+    out = []
+    if not s:
+        return out
+    for group in s.split(","):
+        group = group.strip()
+        if not group:
+            continue
+        alts = []
+        for alt in group.split("|"):
+            alt = alt.strip().split("(")[0].strip()
+            alt = alt.split(":")[0].strip()
+            if alt and re.fullmatch(r"[a-z0-9][a-z0-9+.-]*", alt):
+                alts.append(alt)
+        if alts:
+            out.append(alts)
+    return out
+
+seen = set()
+order = []
+def resolve(name, depth=0):
+    if name in seen or depth > 40:
+        return
+    seen.add(name)
+    meta = pkgs.get(name)
+    if not meta:
+        return
+    # 先递归依赖，再放自己（安装顺序）
+    for key in ("Pre-Depends", "Depends"):
+        for alts in parse_dep(meta.get(key, "")):
+            # 选第一个在索引里存在的候选
+            for cand in alts:
+                if cand in pkgs:
+                    resolve(cand, depth + 1)
+                    break
+    order.append(name)
+
+for w in want:
+    if w not in pkgs:
+        print("  skip %s (not in index)" % w)
+        continue
+    resolve(w)
+
+print("  闭包 %d 个包" % len(order))
+dl = os.path.join(work, "debs")
+os.makedirs(dl, exist_ok=True)
+env = dict(os.environ)
+env["DEBIAN_FRONTEND"] = "noninteractive"
+ok = fail = 0
+for name in order:
+    meta = pkgs[name]
+    fn = meta.get("Filename")
+    if not fn:
+        continue
+    base = os.path.basename(fn)
+    path = os.path.join(dl, base)
+    if not os.path.exists(path):
+        r = subprocess.run(["curl", "-fsSL", "--retry", "2", "-o", path,
+                            mirror + "/" + fn], capture_output=True)
+        if r.returncode != 0:
+            print("  warn: download %s failed" % name)
+            fail += 1
+            continue
+    # -x 只解压，不跑 postinst
+    r = subprocess.run(["sudo", "dpkg-deb", "-x", path, rootfs],
+                       capture_output=True)
+    if r.returncode != 0:
+        print("  warn: extract %s failed: %s" % (name, r.stderr[:120]))
+        fail += 1
+    else:
+        ok += 1
+print("  解包 %d 个，失败 %d 个" % (ok, fail))
+PY
+
+echo "==> 4/5 系统文件 + 精简"
 [ -s "$ROOTFS/etc/passwd" ] || cat > "$ROOTFS/etc/passwd" <<'PW'
 root:x:0:0:root:/root:/bin/bash
 daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
@@ -85,28 +161,23 @@ printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > "$ROOTFS/etc/resolv.conf"
 printf "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost\n" > "$ROOTFS/etc/hosts"
 rm -f "$ROOTFS/etc/mtab"
 
-# ld.so.cache 由 libc6 postinst 生成，这里没跑过；补一个空的也行，
-# ld.so 找不到 cache 会走默认搜索路径（/lib/aarch64-linux-gnu 等）
-sudo mkdir -p "$ROOTFS/etc"
+sudo rm -rf "$ROOTFS"/var/cache/apt/* \
+            "$ROOTFS"/var/lib/apt/lists/* \
+            "$ROOTFS"/usr/share/doc/* \
+            "$ROOTFS"/usr/share/man/* \
+            "$ROOTFS"/usr/share/info/* \
+            "$ROOTFS"/usr/share/lintian \
+            "$ROOTFS"/tmp/* \
+            "$ROOTFS"/var/log/* 2>/dev/null || true
+sudo mkdir -p "$ROOTFS/root/agy-ofm" "$ROOTFS/root/.config/antigravity"
 
-rm -rf "$ROOTFS"/var/cache/apt/* \
-       "$ROOTFS"/var/lib/apt/lists/* \
-       "$ROOTFS"/usr/share/doc/* \
-       "$ROOTFS"/usr/share/man/* \
-       "$ROOTFS"/usr/share/info/* \
-       "$ROOTFS"/usr/share/lintian \
-       "$ROOTFS"/tmp/* \
-       "$ROOTFS"/var/log/* 2>/dev/null || true
-mkdir -p "$ROOTFS/root/agy-ofm" "$ROOTFS/root/.config/antigravity"
-
-echo "--- 最终自检 ---"
 for f in /bin/bash /usr/bin/env /usr/bin/python3; do
   [ -e "$ROOTFS$f" ] && echo "  ok   $f" || { echo "  FAIL $f"; exit 1; }
 done
 [ -e "$ROOTFS/usr/bin/git" ] && echo "  ok   git" || echo "  warn: no git"
 du -sh "$ROOTFS"
 
-echo "==> 6/6 打包"
+echo "==> 5/5 打包"
 cd "$OUT"
 sudo tar -czf rootfs.tar.gz -C rootfs .
 sudo chown "$(id -u):$(id -g)" rootfs.tar.gz
