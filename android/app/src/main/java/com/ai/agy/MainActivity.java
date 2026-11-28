@@ -146,6 +146,20 @@ public class MainActivity extends Activity {
 
                 splash.setStatus("正在启动");
                 AgyService.clearTail();
+
+                // 先确认端口空着。上一次的 language_server 可能变成孤儿
+                // （proot 被回收但里面的进程还活着），不查就启动的话新 LS
+                // 会静默绑端口失败，用户看到的是"重试后连接被重置"。
+                if (!AgyService.awaitPortFree(AgyService.LS_HTTP_PORT, 4000)) {
+                    splash.showError(
+                            "端口 " + AgyService.LS_HTTP_PORT + " 还被上一次的进程占着。",
+                            "上一个 language_server 没退干净。\n"
+                                    + "做法：到系统设置 → 应用 → Antigravity → 强行停止，再打开。\n"
+                                    + "（或用 Termux 跑 pkill -f language_server）",
+                            this::restart);
+                    return;
+                }
+
                 Intent svc = new Intent(this, AgyService.class);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     startForegroundService(svc);
@@ -189,17 +203,14 @@ public class MainActivity extends Activity {
                 String url = base + "/";
                 Log.i(TAG, "loading " + url);
                 runOnUiThread(() -> {
-                    web.loadUrl(url);
-                    // WebView 首帧出来再淡出 splash，避免白闪
+                    // splash 先留着：LS 首屏要 10 秒以上（13MB bundle + 一堆 RPC），
+                    // 这期间直接露出 WebView 就是一片黑，用户会以为卡死了。
+                    // 等到轮询确认 #root 有内容，再把 splash 淡出（见 onRendered）。
                     web.setAlpha(0f);
-                    web.animate().alpha(1f).setDuration(180).start();
-                    splash.animate().alpha(0f).setDuration(180)
-                            .withEndAction(() -> splash.setVisibility(FrameLayout.GONE))
-                            .start();
+                    splash.setStatus("正在载入界面…");
+                    web.loadUrl(url);
                 });
 
-                // 空白兜底：8 秒后如果 #root 里还是空的，把 JS 错误摊出来。
-                // 全黑不是"加载中"，是前端在 Fatal 之后什么都没渲染。
                 checkBlankLater();
             } catch (Exception e) {
                 Log.e(TAG, "boot failed", e);
@@ -219,28 +230,84 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 探一次 #root 的渲染结果。
+     * 轮询 #root 的渲染结果，直到有内容或超时。
      *
      * 为什么用 evaluateJavascript 而不是靠 onPageFinished：
      *   页面加载"成功"和"渲染出东西"是两件事。SPA 在 bundle 解析失败、
      *   首屏 API 401、WebView 太旧不认语法时，onPageFinished 照样回调，
      *   但 #root 是空的——用户看到的就是全黑。
+     *
+     * 为什么要轮询而不是探一次（踩过的坑）：
+     *   LS 首屏要 10 秒以上（13MB bundle + 大量 RPC）。原来 8 秒探一次，
+     *   探到的必然是空，于是把好页面盖成错误层——用户看到"界面出来 10 秒，
+     *   然后报错"。实测探针返回 {"ok":true,"html":29328}，说明界面早就好了。
+     *
+     * 回调解码（第二个坑）：
+     *   evaluateJavascript 给的是 JSON 编码后的字符串，形如
+     *     "{\"ok\":true,\"html\":29328}"
+     *   直接 contains("\"ok\":true") 永远匹配不上（前面有反斜杠）。
+     *   这里先去掉反斜杠再判断，或者直接看 "ok":true / \"ok\":true 两种写法。
      */
     private void checkBlankLater() {
+        final int intervalMs = 2000;
+        final int maxRounds = 30;   // 60 秒
+        pollRoot(0, intervalMs, maxRounds);
+    }
+
+    private void pollRoot(int round, int intervalMs, int maxRounds) {
         root.postDelayed(() -> {
             if (web == null) return;
             web.evaluateJavascript(
+                    // 探针同时带上脚本标签状态：bundle 下载/解析失败的典型特征是
+                    // <script> 还在而 #root 空；而首屏只是慢的时候 #root 会逐渐变长。
                     "(function(){var r=document.getElementById('root');"
+                            + "var s=document.querySelectorAll('script').length;"
                             + "return JSON.stringify({ok:!!r&&r.childElementCount>0,"
-                            + "html:r?r.innerHTML.length:0,"
+                            + "html:r?r.innerHTML.length:0,scripts:s,"
+                            + "rs:document.readyState,"
                             + "ua:navigator.userAgent,"
                             + "uad:navigator.userAgentData?1:0});})()",
                     value -> {
-                        if (value == null || !value.contains("\"ok\":true")) {
-                            showBlankDiagnostics(value);
+                        if (rootRendered(value)) {
+                            onRendered();
+                            return;
                         }
+                        if (round + 1 >= maxRounds) {
+                            showBlankDiagnostics(value);
+                            return;
+                        }
+                        // 中途给一次进度反馈，避免 60 秒里看不出任何动静
+                        if (round == 4) splash.setStatus("界面加载较慢，继续等待…");
+                        pollRoot(round + 1, intervalMs, maxRounds);
                     });
-        }, 8000);
+        }, intervalMs);
+    }
+
+    /**
+     * 判断探针回执是否表示"已经渲染"。
+     *
+     * evaluateJavascript 的返回值是 JSON 字符串字面量，
+     * 里面的引号带反斜杠转义，所以两种写法都要认。
+     */
+    private static boolean rootRendered(String value) {
+        if (value == null) return false;
+        String flat = value.replace("\\\"", "\"");
+        return flat.contains("\"ok\":true") || flat.contains("\"ok\": true");
+    }
+
+    /** 确认 #root 有内容：露出 WebView、收掉 splash。 */
+    private void onRendered() {
+        runOnUiThread(() -> {
+            if (web != null) web.animate().alpha(1f).setDuration(180).start();
+            if (splash.getVisibility() != View.VISIBLE) return;
+            splash.animate().alpha(0f).setDuration(180)
+                    .withEndAction(() -> splash.setVisibility(FrameLayout.GONE))
+                    .start();
+            // 渲染成功后旧的 JS 错误没意义了，清掉免得下次误报时混淆
+            synchronized (jsErrors) {
+                jsErrors.clear();
+            }
+        });
     }
 
     /**
@@ -268,44 +335,65 @@ public class MainActivity extends Activity {
     /** #root 空的时候，把能拿到的线索全摊在错误层上。 */
     private void showBlankDiagnostics(String probe) {
         StringBuilder b = new StringBuilder();
-        b.append("页面加载了，但没有渲染出任何内容（#root 为空）。\n\n");
+        b.append("等了 60 秒，#root 里始终没有内容。\n\n");
         b.append("探针：").append(probe).append("\n");
         String ua = android.webkit.WebSettings.getDefaultUserAgent(this);
         int major = chromeMajor(ua);
-        b.append("WebView UA：").append(ua).append("\n");
         b.append("内核主版本：").append(major == 0 ? "未知" : String.valueOf(major))
                 .append("（main.js 需要 ≥ ").append(MIN_CHROME).append("）\n\n");
         if (major > 0 && major < MIN_CHROME) {
             b.append("根因基本确定：内核太旧，bundle 解析即失败。\n")
-                    .append("修法：开发者选项 → WebView 实现 → 选 Chrome / Huawei WebView")
-                    .append("（本机已装 Chrome 138、Huawei WebView 114，系统自带那个是 83）。\n\n");
+                    .append("修法：开发者选项 → WebView 实现 → 选 Chrome / Huawei WebView。\n\n");
         }
+
+        // LS 是官方账号模式还是网管模式，决定了 RPC 失败是否正常
+        String mode = "未知";
+        try {
+            String t = AgyService.fetchInlineToken(
+                    "http://127.0.0.1:" + AgyService.LS_HTTP_PORT);
+            mode = (t != null && !t.isEmpty()) ? "token 正常" : "token 为空（门禁实例？）";
+        } catch (Exception ignored) {
+        }
+        b.append("端口 ").append(AgyService.LS_HTTP_PORT).append("：").append(mode).append("\n\n");
+
         synchronized (jsErrors) {
             if (!jsErrors.isEmpty()) {
                 b.append("console.error：\n");
                 int n = 0;
                 for (String e : jsErrors) {
-                    if (n++ >= 5) break;
+                    if (n++ >= 6) break;
                     b.append("  · ").append(e).append('\n');
                 }
             } else {
-                b.append("没有 console.error——通常意味着 bundle 还没执行到，"
-                        + "或 WebView 内核太旧直接语法失败。\n");
+                b.append("没有 console.error——bundle 可能根本没执行到。\n");
             }
         }
-        splash.setVisibility(FrameLayout.VISIBLE);
-        splash.setAlpha(1f);
-        splash.showError("Web UI 没有渲染", b.toString(), this::restart);
+        runOnUiThread(() -> {
+            if (web != null) web.setAlpha(0f);
+            splash.setVisibility(FrameLayout.VISIBLE);
+            splash.setAlpha(1f);
+            splash.showError("Web UI 没有渲染", b.toString(), this::restart);
+        });
     }
 
-    /** 重试：杀掉服务、重跑 boot。 */
+    /** 重试：清空 WebView、杀掉服务、重跑 boot。 */
     private void restart() {
         splash.setStatus("正在重试");
+        // 不清 WebView 的话，重试会复用上一个页面的连接状态：
+        // LS 被 stopService 杀掉后 socket 断掉，WebView 那边就报 ERR_CONNECTION_RESET，
+        // 而不是老老实实重新 loadUrl 到新起的服务上。
+        if (web != null) {
+            web.stopLoading();
+            web.loadUrl("about:blank");
+        }
+        synchronized (jsErrors) {
+            jsErrors.clear();
+        }
         try {
             stopService(new Intent(this, AgyService.class));
         } catch (Exception ignored) {
         }
-        root.postDelayed(this::boot, 600);
+        root.postDelayed(this::boot, 1200);
     }
 
     /** GET 一下看端口通没通。LS 对 / 返回 200 + HTML。 */

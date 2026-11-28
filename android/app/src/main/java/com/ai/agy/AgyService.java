@@ -302,10 +302,79 @@ public class AgyService extends Service {
 
     @Override
     public void onDestroy() {
-        for (Process p : children) {
-            try { p.destroy(); } catch (Exception ignored) {}
-        }
+        stopAll();
         super.onDestroy();
+    }
+
+    /**
+     * 把运行时进程树杀干净。
+     *
+     * 为什么不能只 destroy()：
+     *   destroy() 只发 SIGTERM。proot 收到后要靠 --kill-on-exit 去杀里面
+     *   的 language_server；但 proot 自己可能还没走完退出流程就被系统回收，
+     *   于是 language_server 变成**孤儿进程继续占着 18092**。
+     *   下一次启动时新 LS 绑端口失败退出，而 MainActivity 探活拿到孤儿实例
+     *   的 200 —— 表现就是重试后 WebView 报 ERR_CONNECTION_RESET，
+     *   或者加载到一个 token 已失效的旧页面。
+     *
+     * 所以：SIGTERM -> 等 1.5 秒 -> SIGKILL。
+     */
+    private void stopAll() {
+        for (Process p : children) {
+            try {
+                p.destroy();
+            } catch (Exception ignored) {
+            }
+        }
+        // 给 proot 一点时间走它自己的 kill-on-exit
+        for (Process p : children) {
+            try {
+                p.waitFor();     // 已 destroy 的进程这里会立刻返回
+            } catch (Exception ignored) {
+            }
+        }
+        for (Process p : children) {
+            try {
+                if (p.isAlive()) {
+                    p.destroyForcibly();
+                    p.waitFor();
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        children.clear();
+        proc = null;
+    }
+
+    /**
+     * 等端口空出来（最多 timeoutMs）。
+     *
+     * 上一次的 language_server 万一还是孤儿，这里能等到它自己退出；
+     * 等不到就返回 false，让上层明确报错，而不是让新 LS 静默绑端口失败。
+     */
+    public static boolean awaitPortFree(int port, int timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            java.net.ServerSocket s = null;
+            try {
+                s = new java.net.ServerSocket();
+                s.setReuseAddress(false);
+                s.bind(new java.net.InetSocketAddress("127.0.0.1", port));
+                return true;
+            } catch (Exception e) {
+                // 端口还占着
+            } finally {
+                if (s != null) {
+                    try { s.close(); } catch (Exception ignored) {}
+                }
+            }
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                return false;
+            }
+        }
+        return false;
     }
 
     @Override
