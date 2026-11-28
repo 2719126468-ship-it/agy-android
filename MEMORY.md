@@ -2,9 +2,7 @@
 
 写入时间：2026-11-28（晚）
 
-
 ---
-
 
 ## 0. 一句话现状
 
@@ -21,9 +19,7 @@ usrmerge 修好 -> /bin/bash 存在 -> PRoot 起得来 -> language_server 可执
 Gemini **网页端反代**仍可用（用户 cookie，不烧 API 配额）。
 网络链路：免费公共节点在当前出口存活率极低（18276 筛到 1），已固定一条可用 vmess 兜底。
 
-
 ---
-
 
 ## 1. 项目位置
 
@@ -65,7 +61,6 @@ Gemini **网页端反代**仍可用（用户 cookie，不烧 API 配额）。
   $PREFIX/tmp/hub/Antigravity-arm64/   解开的 agy Hub 包（213MB language_server）
   $PREFIX/tmp/asar_out/                解开的 app.asar（1167 entry）
 ```
-
 
 ---
 
@@ -160,7 +155,6 @@ Clash API 切 selector 报错：
 Termux 去第一跳的包被 VPN 再抓回去，每秒几十兆空转。
 `secure-proxy.sh up` 会检测上行网卡强制绑定（本次 `rmnet0`）。
 
-
 ---
 
 ## 3. Gemini API 模型实测
@@ -182,9 +176,7 @@ Termux 去第一跳的包被 VPN 再抓回去，每秒几十兆空转。
 **生图**：8 个 image 模型免费层全 `limit: 0`（账号维度，换出口无效）。
 `gemini-2.5-flash-image` / `3-pro-image` / `3.1-flash-image` / `nano-banana-2.1` 全部 429。
 
-
 ---
-
 
 ## 4. 网页端反代（gweb_gemini.py）
 
@@ -256,9 +248,7 @@ __Secure-OSID  COMPASS  HSID  SID  SIDCC  SSID
 文件位置：`~/.dsh/.gemini-cookies`（JSON，0600）。
 备份在 `~/.dsh/.gemini-cookies.bak.*`。
 
-
 ---
-
 
 ## 5. agy 官方二进制（这次的最大发现）
 
@@ -482,14 +472,9 @@ token 没持久化。真要用 agy 官方模型：**登录完别重启进程**�
 - ❌ Electron + X11：不需要了，Web UI 直接能从 loopback 打开
 - ❌ 逆向 stdin metadata：不存在这个东西
 
-
 ---
 
-
-
-
 ---
-
 
 ## 5.6 证书问题与 CI 构建（2026-11-28）
 
@@ -543,9 +528,7 @@ window.agyComputerPreview
 前端都做了存在性判断（`window.agyXxx ? ... : false`），缺失只是「浏览器检查器/评论锚点」不可用，
 对话、agent、文件、终端、skill、MCP 全正常。
 
-
 ---
-
 
 ## 5.7 Android 外壳（品牌 + 启动层）
 
@@ -615,7 +598,6 @@ c.drawArc(box, angle, 270f, false, ring);   // 右侧 90° 缺口
 常见原因：手机限制了后台子进程。
 开发者选项里打开「停止限制子进程」后重试。
 ```
-
 
 ---
 
@@ -728,7 +710,6 @@ proot 启动 -> BOOT_OK / uid=0 / Debian 12.15
 language_server --stamp -> Built at CL: 1031268331
 ```
 
-
 ---
 
 ## 5.9 CI 与下载（这轮的全部坑）
@@ -803,7 +784,6 @@ aria2c --enable-rpc=false --all-proxy="http://127.0.0.1:2333" \
 
 ⚠️ `gh run download` 在这个出口会卡在 3.5K 不动。改用 `gh api .../artifacts/<id>/zip > x.zip`
 或直接走 Release 公开链接 + aria2c。
-
 
 ---
 
@@ -911,9 +891,7 @@ timeline.fromTo(chars, {opacity: 0}, {
 /* 圆角频次 */ 8px(25) 4px(12) 9999px(10) 6px(9) 3px(9)
 ```
 
-
 ---
-
 
 ## 7. 自己代码里踩过的坑
 
@@ -955,9 +933,7 @@ timeline.fromTo(chars, {opacity: 0}, {
 16. **`setsid` 会 fork** → `$!` 记到已死的父进程 PID，`kill -0` 一律失败，
     表现为「明明起来了却报未运行」。改用 `pgrep -f` 判活。
 
-
 ---
-
 
 ## 8. 环境限制（踩过的）
 
@@ -970,9 +946,7 @@ timeline.fromTo(chars, {opacity: 0}, {
 | `sqlite3` 命令没有 | 但 Python 有 `sqlite3` 模块，能用 |
 | `getent` 没有 | 用 `nslookup` 或 Python socket |
 
-
 ---
-
 
 ## 9. 待办
 
@@ -992,9 +966,7 @@ timeline.fromTo(chars, {opacity: 0}, {
 - [ ] `1PSIDTS` 补上（浏览器重导 cookie），否则几小时后网页端失效
 - [ ] 登录态持久化：登录后别重启 LS，`/root/.config/antigravity` 已建但 token 未必落盘
 
-
 ---
-
 
 ## 10. 关键文件速查
 
