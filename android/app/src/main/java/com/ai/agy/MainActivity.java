@@ -77,17 +77,22 @@ public class MainActivity extends Activity {
 
     private String zhScript() {
         if (zhScript != null) return zhScript;
-        try (java.io.InputStream in = getAssets().open("agy-zh.js")) {
+        zhScript = asset("agy-zh.js");
+        return zhScript;
+    }
+
+    /** 读一个小的文本 asset；读不到返回空串（不抛，缺文件不该让启动失败）。 */
+    private String asset(String name) {
+        try (java.io.InputStream in = getAssets().open(name)) {
             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            zhScript = out.toString("UTF-8");
+            return out.toString("UTF-8");
         } catch (Exception e) {
-            Log.w(TAG, "agy-zh.js missing: " + e);
-            zhScript = "";
+            Log.w(TAG, "asset missing: " + name + " (" + e.getMessage() + ")");
+            return "";
         }
-        return zhScript;
     }
 
     private static final String NLS_SETUP_JS =
@@ -150,6 +155,20 @@ public class MainActivity extends Activity {
                 String zh = zhScript();
                 if (!zh.isEmpty()) {
                     v.evaluateJavascript(zh, null);
+                }
+                // 可用模型清单（实测筛过的 44 个：trae 34 + free 10）。
+                // 暴露成 window.__agyModels，前端或调试时可直接引用。
+                String models = asset("agy-models.js");
+                if (!models.isEmpty()) {
+                    v.evaluateJavascript(models, null);
+                }
+                // 自定义/市场页降级：那页依赖 http://jetski/（Google 内网，
+                // marketplace 默认值就是 "google3"），手机上解析不了，
+                // 只会一直转圈然后报 Failed to load marketplace bundles。
+                // 换成一句能看懂的中文说明，别让人以为是自己网络坏了。
+                String jetski = asset("agy-jetski.js");
+                if (!jetski.isEmpty()) {
+                    v.evaluateJavascript(jetski, null);
                 }
             }
 

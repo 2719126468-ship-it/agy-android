@@ -137,9 +137,14 @@ public final class Payload {
         b.append("  export AGY_LLM_GATEWAY_API_KEY=$OFM_K" + NL);
         // 默认档位改用渠道模型。免费车道那批（kilo-auto/free、openrouter/free）
         // 在很多出口已经被限流到不可用，实测返回 429 "Free usage limit reached"。
+        // 三个档位都用**实测可用**的 trae（字节）渠道模型。
+        // 169 个候选（38 trae + 131 free）逐个打过：只有 44 个能返回，
+        // 其中 trae 全系列 34 个都通，免费那批只有 10 个能用。
+        // 之前默认的 kilo-auto/free、openrouter/free 都在失败的 125 个里，
+        // 这就是「模型总是出错」的直接原因。
         b.append("  export AGY_LLM_GATEWAY_TIER_FLASH=${TIER_FLASH:-trae/Doubao-Seed-Code}" + NL);
-        b.append("  export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${TIER_LITE:-cline/cline-free/nemotron-3.5-super-vl}" + NL);
-        b.append("  export AGY_LLM_GATEWAY_TIER_PRO=${TIER_PRO:-moonshotai/kimi-k3.1-pro}" + NL);
+        b.append("  export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${TIER_LITE:-trae/glm-5.3-flash}" + NL);
+        b.append("  export AGY_LLM_GATEWAY_TIER_PRO=${TIER_PRO:-trae/DeepSeek-V4-Pro}" + NL);
         b.append("  echo \"[start] gateway mode (our-free-model)\" " + NL);
         b.append("else" + NL);
         b.append("  # 官方账号模式：不设 AGY_LLM_GATEWAY_*，UI 里出现完整 Gemini 模型列表" + NL);

@@ -12,7 +12,7 @@ LS 会:
   * /v1/models 只返回健康 lane（Kilo / OpenRouter / Kimi 等），让 LS 默认选中能跑的
   * chat/completions 遇到 429/404/502 自动按 LANES 顺序 failover
 """
-import json, os, time, urllib.request, urllib.error, http.server, socketserver
+import json, os, sys, time, urllib.request, urllib.error, http.server, socketserver
 
 UPSTREAM = os.environ.get("OFM_UPSTREAM", "http://127.0.0.1:18901")
 OFM_KEY  = os.environ.get("OFM_KEY", "ofm-zh-E2Bhnae2YhCKYY7XENtoWOLPW7OHH")
@@ -30,6 +30,158 @@ LANES = [x for x in os.environ.get(
 
 CTX = int(os.environ.get("OFM_CTX", "200000"))
 
+# ── Gemini 两条额外上游 ─────────────────────────────────────────────────────
+#
+# 渠道网关（8326）里已经有 google/* 这一路，但那是 Channel Pack 自己的
+# Gemini 账号，和我们手上这把 API key 是两回事。这里再挂两条独立上游：
+#
+#   gemini-api  官方 REST（generativelanguage.googleapis.com）
+#               key 在 ~/.gemini_key，走代理 2333
+#   gemini-web  网页端反代（batchexecute + cookie），不烧 API 配额
+#               实现在 ~/money/v2sub/gtui/gweb_gemini.py
+#
+# 两者都在模型名前缀上区分，agy 的下拉框里能直接看出走哪条：
+#   gemini-api/gemini-3-flash-preview
+#   gemini-web/gemini-web
+GEM_KEY_FILE = os.path.expanduser("~/.gemini_key")
+GEM_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+GEM_WEB_DIR  = os.path.expanduser("~/money/v2sub/gtui")
+GEM_PROXY    = os.environ.get("GEMINI_PROXY", "http://yg:qTBh2BEjLk6y9sYLBZH1nw@127.0.0.1:2333")
+
+# 从这把 API key 实测能用的模型（2026-11-29，15 个里 5 个通）。
+#
+# 探了 15 个，结果分三类，都不是我们这边能改的：
+#   404  gemini-2.5-flash / 2.5-pro / 2.5-flash-lite
+#        这把 key 没有 2.5 系列的权限（模型在列表里，但 generateContent 直接 404）
+#   429  gemini-3.1-pro-preview / gemini-pro-latest  该 key 的 pro 配额用尽
+#   000/503  3.5-flash / 3.6 / 3.7 / 3.8 / flash-latest  上游超时或不可用
+#
+# 所以默认只留实测通的这 5 个。要加别的，设 GEMINI_API_MODELS 环境变量。
+GEM_API_MODELS = [x for x in os.environ.get(
+    "GEMINI_API_MODELS",
+    "gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-3.1-flash-lite-preview,"
+    "gemini-3.5-flash-lite,gemini-flash-lite-latest"
+).split(",") if x]
+
+
+def gem_key():
+    try:
+        with open(GEM_KEY_FILE) as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def gem_api_chat(body: bytes, model: str, stream: bool):
+    """走官方 REST。把 OpenAI 请求翻成 generateContent。"""
+    key = gem_key()
+    if not key:
+        raise RuntimeError("no gemini key")
+    req = json.loads(body)
+    msgs = req.get("messages") or []
+    sys_parts, contents = [], []
+    for m in msgs:
+        role = m.get("role")
+        text = m.get("content")
+        if isinstance(text, list):
+            text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
+        text = text or ""
+        if role in ("system", "developer"):
+            sys_parts.append({"text": text})
+        else:
+            contents.append({
+                "role": "model" if role == "assistant" else "user",
+                "parts": [{"text": text}],
+            })
+    payload = {"contents": contents or [{"role": "user", "parts": [{"text": "hi"}]}]}
+    if sys_parts:
+        payload["systemInstruction"] = {"parts": sys_parts}
+    gen = {}
+    # Gemini 3 系列默认开思考，thoughtsTokenCount 能吃掉几百 token。
+    # 实测 max_tokens=30 时正文是空串、只有 thoughts；这里给一个下限，
+    # 免得 agy 那边传小值就什么都看不到。
+    want_max = int(req.get("max_tokens") or 0)
+    gen["maxOutputTokens"] = max(want_max, 2048) if want_max else 8192
+    if req.get("temperature") is not None:
+        gen["temperature"] = float(req["temperature"])
+    if gen:
+        payload["generationConfig"] = gen
+
+    url = f"{GEM_API_BASE}/models/{model}:{'streamGenerateContent' if stream else 'generateContent'}?key={key}"
+    if stream:
+        url += "&alt=sse"
+    data = json.dumps(payload).encode()
+    rq = urllib.request.Request(url, data=data, method="POST")
+    rq.add_header("Content-Type", "application/json")
+    opener = urllib.request.build_opener()
+    if GEM_PROXY:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"https": GEM_PROXY, "http": GEM_PROXY}))
+    resp = opener.open(rq, timeout=600)
+    raw = resp.read()
+    if stream:
+        return raw, "text/event-stream"
+    d = json.loads(raw)
+    # generateContent → OpenAI chat.completion
+    text, thought = "", ""
+    for cand in d.get("candidates", []):
+        for part in cand.get("content", {}).get("parts", []):
+            if part.get("thought"):
+                thought += part.get("text", "")
+            else:
+                text += part.get("text", "")
+    msg = {"role": "assistant", "content": text}
+    if thought:
+        msg["reasoning_content"] = thought
+    out = {
+        "id": "chatcmpl-gemini-" + str(int(time.time())),
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": f"gemini-api/{model}",
+        "choices": [{"index": 0, "message": msg,
+                     "finish_reason": "stop"}],
+        "usage": d.get("usageMetadata", {}),
+    }
+    return json.dumps(out).encode(), "application/json"
+
+
+def gem_web_chat(body: bytes):
+    """走网页反代（gweb_gemini.py，cookie + batchexecute）。"""
+    req = json.loads(body)
+    msgs = req.get("messages") or []
+    # 网页端没有 system 概念，并进最后一条用户消息
+    parts = []
+    for m in msgs:
+        role = m.get("role")
+        text = m.get("content")
+        if isinstance(text, list):
+            text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
+        if not text:
+            continue
+        if role in ("system", "developer"):
+            parts.append(text)
+        elif role == "assistant":
+            parts.append("assistant: " + text)
+        else:
+            parts.append(text)
+    prompt = "\n".join(parts) or "你好"
+
+    sys.path.insert(0, GEM_WEB_DIR)
+    import gweb_gemini as gw  # noqa: E402
+    ck = gw.load_cookies()
+    t = gw.fetch_tokens(ck, GEM_PROXY)
+    r = gw.send(prompt, t, ck, GEM_PROXY)
+    out = {
+        "id": "chatcmpl-web-" + str(int(time.time())),
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": "gemini-web",
+        "choices": [{"index": 0,
+                     "message": {"role": "assistant", "content": r.get("text", "")},
+                     "finish_reason": "stop"}],
+    }
+    return json.dumps(out).encode(), "application/json"
+
 
 def log(*a):
     line = " ".join(str(x) for x in a)
@@ -43,13 +195,17 @@ def log(*a):
 
 def catalog():
     ts = int(time.time())
-    return {
-        "object": "list",
-        "data": [{
-            "id": m, "object": "model", "created": ts,
-            "owned_by": "our-free-model", "context_window": CTX,
-        } for m in LANES],
-    }
+    rows = [{
+        "id": m, "object": "model", "created": ts,
+        "owned_by": "our-free-model", "context_window": CTX,
+    } for m in LANES]
+    # Gemini 两条独立上游，用前缀区分
+    for m in GEM_API_MODELS:
+        rows.append({"id": f"gemini-api/{m}", "object": "model", "created": ts,
+                     "owned_by": "gemini-api", "context_window": 1048576})
+    rows.append({"id": "gemini-web", "object": "model", "created": ts,
+                 "owned_by": "gemini-web", "context_window": 1000000})
+    return {"object": "list", "data": rows}
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -107,6 +263,24 @@ class H(http.server.BaseHTTPRequestHandler):
             want = json.loads(body).get("model")
         except Exception:
             pass
+        # ── Gemini 分流 ──────────────────────────────────────────────────
+        # 前缀决定走哪条上游，不走下面的 failover 链：
+        #   gemini-api/<model>  官方 REST
+        #   gemini-web          网页反代
+        if isinstance(want, str) and (want.startswith("gemini-api/") or want == "gemini-web"):
+            is_stream = bool(json.loads(body).get("stream")) if body else False
+            try:
+                if want == "gemini-web":
+                    data, ctype = gem_web_chat(body)
+                else:
+                    data, ctype = gem_api_chat(body, want.split("/", 1)[1], is_stream)
+                log(f"[{time.strftime('%H:%M:%S')}] POST {path} gemini -> {want}")
+                return self._send(200, data, ctype)
+            except Exception as e:
+                log(f"  gemini {want} failed: {e!r}")
+                return self._send(502, json.dumps({"error": {
+                    "message": f"gemini upstream failed: {e}", "type": "server_error"}}).encode())
+
         # 候选：先试想要的，再按 LANES 顺序
         tried, last_err, resp = [], None, None
         order = ([want] if want else []) + [m for m in LANES if m != want]
