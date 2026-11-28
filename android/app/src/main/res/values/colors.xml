@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- agy 官网 --palette-grey-1200，配 #121317 图标底 -->
+    <!-- agy 官网 palette grey 1200，配 #121317 图标底。
+         注意：XML 注释内不能出现连续两个减号，所以这里不写变量名原文。 -->
     <color name="agy_icon_bg">#121317</color>
 </resources>
