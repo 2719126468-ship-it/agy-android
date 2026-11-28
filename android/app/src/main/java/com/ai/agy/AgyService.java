@@ -1,0 +1,227 @@
+package com.ai.agy;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Intent;
+import android.os.IBinder;
+import android.util.Log;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * 本地 agy 运行时。
+ *
+ * 做什么：
+ *   1. RuntimeInstaller 把 assets/rootfs.tar.gz 解到 files/rootfs
+ *   2. Payload 把 language_server / 网关脚本注入 rootfs
+ *   3. 用 jniLibs 里的 PRoot 跑 start.sh
+ *
+ * proot 从哪来：
+ *   本机验证过的组合（Termux proot 5.1.107 + loader + libtalloc + libandroid-shmem），
+ *   放在 jniLibs/arm64-v8a，Android 会把它们解到 nativeLibraryDir。
+ *   libproot.so 的 DT_NEEDED 已从 libtalloc.so.2 改成 libtalloc.so，
+ *   因为 Android 只允许 lib*.so 这种命名的文件出现在 nativeLibraryDir。
+ */
+public class AgyService extends Service {
+
+    private static final String TAG = "agy";
+    private static final String CH = "agy-runtime";
+
+    /** 旧 gtui 路线用的端口。 */
+    public static final int PORT = 18960;
+    /** agy language_server 的 HTTP 端口（Web UI 走这个，避开自签证书）。 */
+    public static final int LS_HTTP_PORT = 18092;
+    /** agy language_server 的 HTTPS 端口（gRPC，内部用）。 */
+    public static final int LS_HTTPS_PORT = 18091;
+    /** our-free-model 网关代理监听端口。 */
+    public static final int OFM_PORT = 18950;
+    /** our-free-model 上游：Termux 侧 18901（settings.json forward 段）。 */
+    private static final String OFM_UPSTREAM = "http://127.0.0.1:18901";
+    /** LS 日志，出问题直接看这个。 */
+    public static final String LS_LOG = "/root/ls.log";
+
+    private Process proc;
+    private final List<Process> children = new ArrayList<>();
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        createChannel();
+        startForeground(1, buildNotification("agy 运行时启动中"));
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (proc == null || !proc.isAlive()) {
+            startRuntime();
+        }
+        return START_STICKY;
+    }
+
+    private void startRuntime() {
+        new Thread(() -> {
+            try {
+                File rootfs = RuntimeInstaller.rootfsDir(this);
+                Payload.install(this, rootfs);
+
+                File nativeDir = new File(getApplicationInfo().nativeLibraryDir);
+                File proot = new File(nativeDir, "libproot.so");
+                File loader = new File(nativeDir, "libproot-loader.so");
+                if (!proot.isFile()) {
+                    throw new IOException("libproot.so 缺失：" + proot);
+                }
+
+                List<String> cmd = new ArrayList<>();
+                cmd.add(proot.getAbsolutePath());
+                cmd.add("--kill-on-exit");
+                cmd.add("--link2symlink");
+                cmd.add("--sysvipc");
+                cmd.add("-0");
+                cmd.add("--change-id=0:0");
+                // rootfs 用相对路径 + 先 chdir 进去：proot 对长路径绑定更稳
+                cmd.add("--rootfs=.");
+                cmd.add("--cwd=/root");
+                cmd.add("--bind=/dev");
+                cmd.add("--bind=/proc");
+                cmd.add("--bind=/sys");
+                cmd.add("--bind=/dev/urandom:/dev/random");
+                cmd.add("--bind=/storage/emulated/0:/sdcard");
+                cmd.add("--bind=/storage/emulated/0:/mnt/sdcard");
+                cmd.add("--bind=/data/data/" + getPackageName() + "/files:/host");
+                cmd.add("/bin/bash");
+                cmd.add("-lc");
+                cmd.add(Payload.entryCommand(this));
+
+                ProcessBuilder pb = new ProcessBuilder(cmd);
+                // proot 的 rootfs 相对路径要求 cwd 在 rootfs 里
+                pb.directory(rootfs);
+                pb.redirectErrorStream(true);
+
+                // 关键：不能继承 Termux 的 LD_PRELOAD（libtermux-exec），
+                // 它会让 proot 在 Android linker 下解析 guest 程序失败。
+                pb.environment().clear();
+                pb.environment().put("PATH",
+                        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+                pb.environment().put("HOME", "/root");
+                pb.environment().put("TERM", "xterm-256color");
+                pb.environment().put("LANG", "C.UTF-8");
+                pb.environment().put("PROOT_TMP_DIR", getCacheDir().getAbsolutePath());
+                pb.environment().put("PROOT_L2S_DIR", new File(rootfs, ".l2s").getAbsolutePath());
+                pb.environment().put("PROOT_NO_SECCOMP", "1");
+                pb.environment().put("LD_LIBRARY_PATH", nativeDir.getAbsolutePath());
+                pb.environment().put("PROOT_LOADER", loader.getAbsolutePath());
+                // our-free-model 网关参数
+                pb.environment().put("OFM_UPSTREAM", OFM_UPSTREAM);
+                pb.environment().put("OFM_LISTEN", String.valueOf(OFM_PORT));
+                pb.environment().put("LS_HTTP_PORT", String.valueOf(LS_HTTP_PORT));
+                pb.environment().put("LS_HTTPS_PORT", String.valueOf(LS_HTTPS_PORT));
+
+                proc = pb.start();
+                children.add(proc);
+                pipe(proc);
+                Log.i(TAG, "runtime started, pid=" + proc.pid());
+                updateNotification("agy 运行中 · 端口 " + LS_HTTP_PORT);
+
+                int code = proc.waitFor();
+                Log.w(TAG, "runtime exited: " + code);
+                updateNotification("agy 已退出（" + code + "）");
+            } catch (Exception e) {
+                Log.e(TAG, "runtime failed", e);
+                updateNotification("启动失败：" + e.getMessage());
+            }
+        }, "agy-runtime").start();
+    }
+
+    /**
+     * 从 LS 的发现文件里读 CSRF token。
+     * 路径：&lt;rootfs&gt;/root/.gemini/antigravity/daemon/hub_&lt;httpPort&gt;.json
+     * 注意文件名里的端口是 httpPort，不是 httpsPort。
+     */
+    public static String readCsrfToken(android.content.Context ctx) {
+        File dir = new File(RuntimeInstaller.rootfsDir(ctx),
+                "root/.gemini/antigravity/daemon");
+        File f = new File(dir, "hub_" + LS_HTTP_PORT + ".json");
+        if (!f.isFile()) {
+            // 端口可能被占，退回扫目录里最新的一个
+            File[] all = dir.listFiles();
+            if (all == null || all.length == 0) return null;
+            File newest = all[0];
+            for (File x : all) {
+                if (x.lastModified() > newest.lastModified()) newest = x;
+            }
+            f = newest;
+        }
+        try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line);
+            Matcher m = Pattern.compile("\"csrfToken\"\\s*:\\s*\"([^\"]+)\"").matcher(sb);
+            return m.find() ? m.group(1) : null;
+        } catch (Exception e) {
+            Log.w(TAG, "readCsrfToken: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private void pipe(Process p) {
+        new Thread(() -> {
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(p.getInputStream()))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    Log.i(TAG, "[rt] " + line);
+                }
+            } catch (IOException ignored) {
+            }
+        }, "agy-log").start();
+    }
+
+    @Override
+    public void onDestroy() {
+        for (Process p : children) {
+            try { p.destroy(); } catch (Exception ignored) {}
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    private void createChannel() {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            NotificationChannel ch = new NotificationChannel(
+                    CH, "agy 运行时", NotificationManager.IMPORTANCE_LOW);
+            ch.setDescription("agy agent 运行状态");
+            nm.createNotificationChannel(ch);
+        }
+    }
+
+    private Notification buildNotification(String text) {
+        Notification.Builder b = (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O)
+                ? new Notification.Builder(this, CH)
+                : new Notification.Builder(this);
+        return b.setContentTitle("agy")
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setOngoing(true)
+                .build();
+    }
+
+    private void updateNotification(String text) {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        nm.notify(1, buildNotification(text));
+    }
+}

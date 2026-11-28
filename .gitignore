@@ -1,0 +1,11 @@
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/assets/rootfs.tar.gz
+android/app/src/main/assets/agy
+android/keystore.jks
+android/debug.keystore
+*.apk
+out/
+.ofm-*.log

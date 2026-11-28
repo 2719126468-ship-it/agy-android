@@ -1,0 +1,73 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.ai.agy'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.ai.agy'
+        minSdk 29
+        targetSdk 35
+        versionCode (project.findProperty('versionCode') ?: '1') as Integer
+        versionName (project.findProperty('versionName') ?: '1.0.0')
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    // 用命令行传进来的 keystore 签名；没传就退回 debug
+    signingConfigs {
+        release {
+            def ks = project.findProperty('agyKeystore')
+            if (ks) {
+                storeFile file(ks)
+                storePassword project.findProperty('agyKeystorePass') ?: ''
+                keyAlias project.findProperty('agyKeyAlias') ?: ''
+                keyPassword project.findProperty('agyKeyPass') ?: ''
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            def ks = project.findProperty('agyKeystore')
+            signingConfig ks ? signingConfigs.release : signingConfigs.debug
+        }
+        debug {
+            applicationIdSuffix '.debug'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    // rootfs.tar.xz ~180MB，必须关掉压缩否则构建时 OOM
+    aaptOptions {
+        noCompress 'gz', 'tar.gz'
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+
+    sourceSets {
+        main {
+            assets.srcDirs = ['src/main/assets']
+            jniLibs.srcDirs = ['src/main/jniLibs']
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+    implementation 'androidx.webkit:webkit:1.12.1'
+    implementation 'com.google.android.material:material:1.12.0'
+}

@@ -1,0 +1,18 @@
+#!/bin/sh
+# Gradle wrapper 精简版：没有 wrapper jar 时自己下载 gradle 再执行。
+# Actions 上用 gradle/actions/setup-gradle 也行，这里给本地用。
+set -e
+DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+GRADLE_USER_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}"
+VER=8.11.1
+DIST="$GRADLE_USER_HOME/wrapper/dists/gradle-$VER-bin"
+BIN="$DIST/gradle-$VER/bin/gradle"
+if [ ! -x "$BIN" ]; then
+  echo "downloading gradle $VER ..." >&2
+  mkdir -p "$DIST"
+  TMP="${TMPDIR:-/tmp}/gradle-$VER.zip"
+  curl -fsSL -o "$TMP" "https://services.gradle.org/distributions/gradle-$VER-bin.zip"
+  unzip -q "$TMP" -d "$DIST"
+  rm -f "$TMP"
+fi
+exec "$BIN" -p "$DIR" "$@"

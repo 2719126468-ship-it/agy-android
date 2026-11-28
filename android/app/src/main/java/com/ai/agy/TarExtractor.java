@@ -1,0 +1,206 @@
+package com.ai.agy;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+
+/**
+ * 最小 tar 解析器（GNU + POSIX ustar）。
+ *
+ * 为什么自己写而不是用 Commons Compress：
+ *   Commons Compress 会带进十几个类、APK 体积 +300KB，而我们只需要
+ *   「把 rootfs.tar.gz 解开」这一件事。自己写还能精确处理 GNU 长文件名
+ *   和路径穿越防护。
+ *
+ * 状态机三段：
+ *   1. 攒满 512 字节 header
+ *   2. 按 header 里的 size 把文件内容写出去
+ *   3. 跳过 size 到 512 对齐的补位字节
+ */
+public final class TarExtractor {
+
+    private static final int BLOCK = 512;
+
+    /** 当前处理到哪一步。用常量而不是 enum，省一次类加载。 */
+    private static final int S_HEADER = 0;
+    private static final int S_DATA = 1;
+    private static final int S_PAD = 2;
+    private static final int S_LONGNAME = 3;
+
+    private final File dest;
+    private final byte[] header = new byte[BLOCK];
+    private int hoff = 0;
+    private int state = S_HEADER;
+
+    /** 当前正在写的文件。 */
+    private OutputStream cur;
+    /** 当前条目还剩多少字节。 */
+    private long remain;
+    /** 当前条目内容总长（算补位用）。 */
+    private long curSize;
+    /** 到 512 对齐还要跳过多少字节。 */
+    private long padSkip;
+    /** GNU 长文件名缓冲。 */
+    private ByteArrayOutputStream longBuf;
+    /** 下一个 header 要用的长文件名。 */
+    private String pendingLongName;
+    /** 收到全零块 = 归档结束。 */
+    private boolean ended;
+
+    public TarExtractor(File dest) {
+        this.dest = dest;
+    }
+
+    public void write(byte[] buf, int off, int len) throws IOException {
+        while (len > 0 && !ended) {
+            switch (state) {
+                case S_DATA: {
+                    int n = (int) Math.min(len, remain);
+                    cur.write(buf, off, n);
+                    off += n; len -= n; remain -= n;
+                    if (remain == 0) {
+                        cur.close();
+                        cur = null;
+                        long r = curSize % BLOCK;
+                        padSkip = (r == 0) ? 0 : (BLOCK - r);
+                        state = S_PAD;
+                    }
+                    break;
+                }
+                case S_LONGNAME: {
+                    int n = (int) Math.min(len, remain);
+                    longBuf.write(buf, off, n);
+                    off += n; len -= n; remain -= n;
+                    if (remain == 0) {
+                        String s = new String(longBuf.toByteArray(), StandardCharsets.UTF_8);
+                        int z = s.indexOf(0);
+                        if (z >= 0) s = s.substring(0, z);
+                        pendingLongName = s.trim();
+                        longBuf = null;
+                        long r = curSize % BLOCK;
+                        padSkip = (r == 0) ? 0 : (BLOCK - r);
+                        state = S_PAD;
+                    }
+                    break;
+                }
+                case S_PAD: {
+                    int n = (int) Math.min(len, padSkip);
+                    padSkip -= n;
+                    off += n; len -= n;
+                    if (padSkip == 0) state = S_HEADER;
+                    break;
+                }
+                default: { // S_HEADER
+                    int n = Math.min(len, BLOCK - hoff);
+                    System.arraycopy(buf, off, header, hoff, n);
+                    hoff += n; off += n; len -= n;
+                    if (hoff == BLOCK) {
+                        hoff = 0;
+                        handleHeader();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    private void handleHeader() throws IOException {
+        if (isZero(header)) {
+            ended = true;
+            return;
+        }
+
+        String name = str(header, 0, 100);
+        String prefix = str(header, 345, 155);
+        if (!prefix.isEmpty()) name = prefix + "/" + name;
+        long size = oct(header, 124, 12);
+        char type = (char) (header[156] & 0xff);
+        if (type == 0) type = 48;
+
+        if (type == 76) {           // L: GNU 长文件名
+            longBuf = new ByteArrayOutputStream((int) Math.max(16, size));
+            remain = size;
+            curSize = size;
+            state = S_LONGNAME;
+            return;
+        }
+        if (type == 120 || type == 103) {  // x/g: pax 扩展头，跳过
+            beginSkip(size);
+            return;
+        }
+
+        if (pendingLongName != null && !pendingLongName.isEmpty()) {
+            name = pendingLongName;
+            pendingLongName = null;
+        }
+
+        File target = safeResolve(name);
+
+        if (type == 53) {           // 5: 目录
+            target.mkdirs();
+            beginSkip(0);
+            return;
+        }
+        if (type == 48 || type == 55) {  // 0/7: 普通文件
+            File parent = target.getParentFile();
+            if (parent != null) parent.mkdirs();
+            cur = new FileOutputStream(target);
+            remain = size;
+            curSize = size;
+            state = (size == 0) ? S_PAD : S_DATA;
+            if (size == 0) padSkip = 0;
+            return;
+        }
+        beginSkip(size);
+    }
+
+    private void beginSkip(long size) {
+        cur = null;
+        remain = 0;
+        curSize = size;
+        long r = size % BLOCK;
+        padSkip = (r == 0) ? 0 : (BLOCK - r);
+        state = (padSkip == 0) ? S_HEADER : S_PAD;
+    }
+
+    private File safeResolve(String name) throws IOException {
+        File f = new File(dest, name).getCanonicalFile();
+        String base = dest.getCanonicalPath();
+        if (!f.getPath().equals(base) && !f.getPath().startsWith(base + File.separator)) {
+            throw new IOException("tar 里有越界路径: " + name);
+        }
+        return f;
+    }
+
+    private static boolean isZero(byte[] b) {
+        for (byte x : b) if (x != 0) return false;
+        return true;
+    }
+
+    private static String str(byte[] b, int off, int len) {
+        int end = off;
+        while (end < off + len && b[end] != 0) end++;
+        return new String(b, off, end - off, StandardCharsets.UTF_8);
+    }
+
+    private static long oct(byte[] b, int off, int len) {
+        long v = 0;
+        for (int i = off; i < off + len; i++) {
+            int c = b[i] & 0xff;
+            if (c == 0 || c == 32) continue;
+            if (c < 48 || c > 55) break;
+            v = v * 8 + (c - 48);
+        }
+        return v;
+    }
+
+    public void finish() throws IOException {
+        if (cur != null) {
+            cur.close();
+            cur = null;
+        }
+    }
+}

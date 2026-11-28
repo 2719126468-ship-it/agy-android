@@ -1,0 +1,327 @@
+name: Build agy-android APK
+
+# 手工触发。为什么不放 push 触发：
+#   完整构建（rootfs + APK）要 20-30 分钟，占 Actions 额度；
+#   而且 rootfs 内容基本不变，没必要每次 push 都重建。
+on:
+  workflow_dispatch:
+    inputs:
+      agy_version:
+        description: 'agy 版本（留空 = 最新稳定版）'
+        type: string
+        default: ''
+      rootfs_variant:
+        description: 'rootfs 变体'
+        type: choice
+        default: minimal
+        options:
+          - minimal   # python + node + git + curl，约 180MB
+          - full      # 再加 build-essential / clang / rust，约 900MB
+      version_code:
+        description: 'Android versionCode（留空 = run number）'
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: agy-android-build
+  cancel-in-progress: false
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+  ANDROID_COMPILE_SDK: "35"
+  ANDROID_MIN_SDK: "29"
+  ANDROID_TARGET_SDK: "35"
+  NDK_VERSION: "27.2.12479018"
+
+jobs:
+  # ───────────────────────────────────────────────
+  # 1. Debian rootfs（PRoot 用）
+  # ───────────────────────────────────────────────
+  rootfs:
+    name: Build Debian rootfs (${{ inputs.rootfs_variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq debootstrap qemu-user-static binfmt-support xz-utils rsync
+
+      - name: Register binfmt for arm64
+        run: |
+          sudo update-binfmts --enable qemu-aarch64 || true
+          ls /proc/sys/fs/binfmt_misc/ | grep -i aarch64 || true
+
+      - name: debootstrap arm64 bookworm
+        run: |
+          set -euo pipefail
+          ROOTFS="${{ github.workspace }}/out/rootfs"
+          sudo mkdir -p "$ROOTFS"
+          sudo debootstrap --arch=arm64 --variant=minbase \
+            --include=ca-certificates,curl,git,python3,python3-pip,python3-venv,nodejs,npm,openssl,procps \
+            bookworm "$ROOTFS" https://deb.debian.org/debian
+
+      - name: Install agy runtime deps inside rootfs
+        run: |
+          set -euo pipefail
+          ROOTFS="${{ github.workspace }}/out/rootfs"
+          VARIANT="${{ inputs.rootfs_variant }}"
+          sudo cp /usr/bin/qemu-aarch64-static "$ROOTFS/usr/bin/" || true
+          sudo mount --bind /dev  "$ROOTFS/dev"
+          sudo mount --bind /proc "$ROOTFS/proc"
+          sudo mount --bind /sys  "$ROOTFS/sys"
+
+          if [ "$VARIANT" = "full" ]; then
+            EXTRA="build-essential clang lld cmake pkg-config libssl-dev rustc cargo golang ripgrep fd-find jq unzip wget"
+          else
+            EXTRA="ripgrep jq unzip wget less"
+          fi
+
+          sudo chroot "$ROOTFS" /bin/bash -c "
+            set -eux
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            apt-get install -y -qq $EXTRA
+            apt-get clean
+            rm -rf /var/lib/apt/lists/*
+          "
+
+          sudo umount "$ROOTFS/sys"  "$ROOTFS/proc" "$ROOTFS/dev" || true
+
+      - name: Trim rootfs
+        run: |
+          set -euo pipefail
+          ROOTFS="${{ github.workspace }}/out/rootfs"
+          sudo rm -rf "$ROOTFS"/var/cache/apt/* "$ROOTFS"/usr/share/doc/* "$ROOTFS"/usr/share/man/* "$ROOTFS"/usr/share/info/* "$ROOTFS"/tmp/* "$ROOTFS"/usr/bin/qemu-aarch64-static
+          sudo du -sh "$ROOTFS"
+
+      - name: Pack rootfs
+        run: |
+          set -euo pipefail
+          cd "${{ github.workspace }}/out"
+          sudo tar -czf rootfs.tar.gz -C rootfs .
+          ls -lh rootfs.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rootfs
+          path: out/rootfs.tar.gz
+          retention-days: 3
+
+  # ───────────────────────────────────────────────
+  # 2. 取 agy CLI（Linux arm64）
+  # ───────────────────────────────────────────────
+  agy:
+    name: Fetch agy language_server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve agy version
+        id: ver
+        run: |
+          set -euo pipefail
+          VER="${{ inputs.agy_version }}"
+          if [ -z "$VER" ]; then
+            # Hub 包的版本号形如 2.36.0-5596661662220288，从官方下载页拿
+            VER=$(curl -fsSL https://antigravity.google/download/ \
+                  | grep -oE 'antigravity-hub/[0-9.]+-[0-9]+' \
+                  | head -1 | sed 's#antigravity-hub/##')
+          fi
+          test -n "$VER" || { echo 'cannot resolve agy version'; exit 1; }
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "agy version: $VER"
+
+      # 关键：要的是 Hub 包（含 resources/bin/language_server，
+      # 这才是真正能跑在 PRoot 里的 CLI 后端），不是 windows 的 .exe，
+      # 也不是只有壳的 CLI tar。
+      - name: Download Hub bundle (linux-arm)
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.version }}"
+          mkdir -p out
+          BASE="https://storage.googleapis.com/antigravity-public/antigravity-hub/${VER}/linux-arm"
+          for u in \
+            "${BASE}/Antigravity.tar.gz" \
+            "${BASE}/Antigravity-arm64.tar.gz" ; do
+            echo "try $u"
+            if curl -fsSL --retry 3 --retry-delay 2 -o out/agy.tar.gz "$u"; then
+              echo "got: $u"; break
+            fi
+          done
+          test -s out/agy.tar.gz || { echo 'no downloadable Hub bundle'; exit 1; }
+          ls -lh out/agy.tar.gz
+          # 校验必须含 language_server，否则拉错了包
+          tar -tzf out/agy.tar.gz | grep -q 'resources/bin/language_server' \
+            || { echo 'bundle has no resources/bin/language_server'; tar -tzf out/agy.tar.gz | head -20; exit 1; }
+
+      - name: Extract language_server
+        run: |
+          set -euo pipefail
+          mkdir -p out/agy
+          tar -xzf out/agy.tar.gz -C out/agy
+          LS=$(find out/agy -type f -name language_server | head -1)
+          test -n "$LS" || { echo 'language_server not found after extract'; exit 1; }
+          echo "found: $LS ($(du -h "$LS" | cut -f1))"
+          file "$LS"
+          # 只留 language_server，206MB 的包其余部分（Electron 壳 220MB + locales）
+          # 对 PRoot CLI 模式无用
+          mkdir -p out/bin
+          install -m 0755 "$LS" out/bin/language_server
+          rm -rf out/agy out/agy.tar.gz
+          ls -lh out/bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agy-cli
+          path: out/agy
+          retention-days: 3
+
+  # ───────────────────────────────────────────────
+  # 3. 构建 APK
+  # ───────────────────────────────────────────────
+  apk:
+    name: Build APK
+    needs: [rootfs, agy]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install NDK + platform
+        run: |
+          sdkmanager --install "platforms;android-${{ env.ANDROID_COMPILE_SDK }}" "build-tools;35.0.0" "ndk;${{ env.NDK_VERSION }}" | tail -5
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rootfs
+          path: in/rootfs
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: agy-cli
+          path: in/agy
+
+      - name: Fetch PRoot natives (Termux aarch64 packages)
+        run: |
+          set -euo pipefail
+          # PRoot 决定 APK 能不能跑起来。用 Termux 官方 aarch64 包，本机已实测。
+          # 不 pin 版本，从 Packages 索引解析 Filename，避免上游换版本就挂。
+          IDX=https://packages.termux.dev/apt/termux-main/dists/stable/main/binary-aarch64/Packages
+          BASE=https://packages.termux.dev/apt/termux-main
+          curl -fsSL "$IDX" -o /tmp/Packages
+          pkg_file() {
+            awk -v p="$1" 'BEGIN{f=0} $0=="Package: " p {f=1} f && /^Filename:/ {print $2; exit}' /tmp/Packages
+          }
+          rm -rf /tmp/proot-pkgs && mkdir -p /tmp/proot-pkgs
+          cd /tmp/proot-pkgs
+          for name in proot libtalloc libandroid-shmem; do
+            f=$(pkg_file "$name")
+            test -n "$f" || { echo "no Filename for $name"; exit 1; }
+            echo "$name -> $f"
+            curl -fsSL "$BASE/$f" -O
+          done
+          for d in *.deb; do dpkg-deb -x "$d" ./x; done
+          J="$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$J"
+          T=x/data/data/com.termux/files/usr
+          cp "$T/bin/proot"               "$J/libproot.so"
+          cp "$T/libexec/proot/loader"    "$J/libproot-loader.so"
+          cp "$T"/lib/libtalloc.so.2.*    "$J/libtalloc.so"
+          cp "$T/lib/libandroid-shmem.so" "$J/libandroid-shmem.so"
+          chmod 755 "$J"/*
+          python3 "$GITHUB_WORKSPACE/scripts/patch-proot-needed.py" "$J/libproot.so"
+          readelf -d "$J/libproot.so" | grep NEEDED
+          ls -lh "$J"
+      - name: Stage payload into assets
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/assets
+          cp in/rootfs/rootfs.tar.gz android/app/src/main/assets/rootfs.tar.gz
+
+          # 主路线：官方 language_server（PRoot 内可直接跑）+ 本地网关壳
+          LS=$(find in/agy -type f -name 'language_server' | head -1 || true)
+          if [ -n "$LS" ]; then
+            cp "$LS" android/app/src/main/assets/language_server
+            cp scripts/ofm_gateway_proxy.py android/app/src/main/assets/
+            echo "${{ needs.agy.outputs.version }}" > android/app/src/main/assets/agy.version
+            file android/app/src/main/assets/language_server
+          else
+            # 兜底：旧 gtui 路线
+            AGYBIN=$(find in/agy -type f -name 'agy' | head -1 || true)
+            if [ -n "$AGYBIN" ]; then
+              cp "$AGYBIN" android/app/src/main/assets/agy
+              echo "${{ needs.agy.outputs.version }}" > android/app/src/main/assets/agy.version
+            else
+              echo '::warning::既没有 language_server 也没有 agy，只打包 rootfs'
+              : > android/app/src/main/assets/agy.version
+            fi
+          fi
+          ls -lh android/app/src/main/assets/
+
+      - name: Prepare signing
+        run: |
+          set -euo pipefail
+          if [ -n "${{ secrets.AGY_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.AGY_KEYSTORE_BASE64 }}" | base64 -d > android/keystore.jks
+            echo "AGY_KEYSTORE_FILE=$PWD/android/keystore.jks" >> "$GITHUB_ENV"
+            echo "AGY_KEYSTORE_PASS=${{ secrets.AGY_KEYSTORE_PASS }}" >> "$GITHUB_ENV"
+            echo "AGY_KEY_ALIAS=${{ secrets.AGY_KEY_ALIAS }}" >> "$GITHUB_ENV"
+            echo "AGY_KEY_PASS=${{ secrets.AGY_KEY_PASS }}" >> "$GITHUB_ENV"
+            echo 'using release keystore'
+          else
+            keytool -genkeypair -v -keystore android/debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US" 2>/dev/null
+            echo "AGY_KEYSTORE_FILE=$PWD/android/debug.keystore" >> "$GITHUB_ENV"
+            echo "AGY_KEYSTORE_PASS=android" >> "$GITHUB_ENV"
+            echo "AGY_KEY_ALIAS=androiddebugkey" >> "$GITHUB_ENV"
+            echo "AGY_KEY_PASS=android" >> "$GITHUB_ENV"
+            echo '::warning::用 debug 签名（未配 AGY_KEYSTORE_BASE64）'
+          fi
+
+      - name: Gradle build
+        working-directory: android
+        env:
+          VC_IN: ${{ inputs.version_code }}
+          VN_IN: ${{ needs.agy.outputs.version }}
+          RUN_NUM: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          VC="${VC_IN:-$RUN_NUM}"
+          VN="${VN_IN:-1.0.0}"
+          ./gradlew --no-daemon assembleRelease \
+            -PversionCode="$VC" \
+            -PversionName="$VN" \
+            -PagyKeystore="$AGY_KEYSTORE_FILE" \
+            -PagyKeystorePass="$AGY_KEYSTORE_PASS" \
+            -PagyKeyAlias="$AGY_KEY_ALIAS" \
+            -PagyKeyPass="$AGY_KEY_PASS"
+
+      - name: Collect APK
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          find android -name '*.apk' -type f -exec cp {} out/ \;
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agy-android-apk
+          path: out/*.apk
+          retention-days: 14
