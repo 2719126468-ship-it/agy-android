@@ -159,9 +159,16 @@ jobs:
           done
           test -s out/agy.tar.gz || { echo 'no downloadable Hub bundle'; exit 1; }
           ls -lh out/agy.tar.gz
-          # 校验必须含 language_server，否则拉错了包
-          tar -tzf out/agy.tar.gz | grep -q 'resources/bin/language_server' \
-            || { echo 'bundle has no resources/bin/language_server'; tar -tzf out/agy.tar.gz | head -20; exit 1; }
+          # 校验必须含 language_server。
+          # 注意：不能写 `tar -tzf ... | grep -q`——grep 提前退出会让 tar 收到 SIGPIPE，
+          # 在 `set -o pipefail` 下整个步骤直接失败（exit 2）。先落盘再 grep。
+          tar -tzf out/agy.tar.gz > out/list.txt
+          if ! grep -q 'resources/bin/language_server' out/list.txt; then
+            echo 'bundle has no resources/bin/language_server'
+            head -20 out/list.txt
+            exit 1
+          fi
+          grep 'resources/bin/language_server' out/list.txt
 
       - name: Extract language_server
         run: |
