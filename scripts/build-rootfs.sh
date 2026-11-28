@@ -196,6 +196,49 @@ for f in /bin/bash /usr/bin/bash /bin/sh /usr/bin/env /usr/bin/python3 /usr/bin/
 done
 du -sh "$ROOTFS"
 
+echo "==> 4.5/5 补 usrmerge 链接（关键）"
+# Debian bookworm 是 usrmerge 布局：/bin /lib /sbin 本应是指向 usr/ 的软链接。
+# 普通安装由 usrmerge 包的 postinst 建这些链接，而 debootstrap --foreign 跳过了
+# 第二段（就是那些 postinst），所以 bin/ lib/ sbin/ 只是空壳目录：
+#   bin/  只有 kill ps tar 这几个真文件，没有 bash
+#   usr/bin/ 有 344 个，包括 bash
+# 结果：PRoot 里 exec /bin/bash 直接 ENOENT，AgyService 看到退出码 1。
+# 这里手工把它们合并掉：把 bin/ 里独有的文件搬进 usr/bin，再整个替换成软链接。
+merge_dir() {
+  local d=$1
+  local target="usr/$d"
+  [ -d "$ROOTFS/$d" ] || return 0
+  # 已经是软链接就不用管（某些镜像已经合并过）
+  if [ -L "$ROOTFS/$d" ]; then
+    echo "  $d 已是软链接，跳过"
+    return 0
+  fi
+  mkdir -p "$ROOTFS/$target"
+  # 把 $d 下独有的文件搬到 usr/$d（同名已在 usr 里的跳过，usr 优先）
+  if [ -d "$ROOTFS/$d" ]; then
+    ( cd "$ROOTFS/$d" && find . -mindepth 1 -maxdepth 1 ) | while read -r item; do
+      item=${item#./}
+      if [ -e "$ROOTFS/$target/$item" ] || [ -L "$ROOTFS/$target/$item" ]; then
+        : # usr 里已有，丢弃旧目录里这份
+      else
+        mv "$ROOTFS/$d/$item" "$ROOTFS/$target/$item"
+      fi
+    done
+  fi
+  rm -rf "$ROOTFS/$d"
+  ln -s "$target" "$ROOTFS/$d"
+  echo "  $d -> $target"
+}
+
+for d in bin sbin lib lib64; do
+  merge_dir "$d"
+done
+
+# 自检：这三个必须能通过软链接访问到
+for f in /bin/bash /bin/sh /usr/bin/env; do
+  if [ -e "$ROOTFS$f" ]; then echo "  ok   $f"; else echo "  FAIL $f（usrmerge 未生效）"; exit 1; fi
+done
+
 echo "==> 5/5 打包"
 cd "$OUT"
 tar --owner=0 --group=0 --numeric-owner -czf rootfs.tar.gz -C rootfs .
