@@ -10,7 +10,10 @@ android {
         applicationId 'com.ai.agy'
         minSdk 29
         targetSdk 35
-        versionCode (project.findProperty('versionCode') ?: '1') as Integer
+        // 注意：CI 里 -PversionCode 可能被传成空串（inputs.version_code 默认见空），
+        // 那样 '' as Integer 会抛 "Value is null"。这里显式过滤空值。
+        def vc = project.findProperty('versionCode')
+        versionCode (vc != null && !vc.toString().trim().isEmpty() ? vc.toString().trim().toInteger() : 1)
         versionName (project.findProperty('versionName') ?: '1.0.0')
 
         ndk {
