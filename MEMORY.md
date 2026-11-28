@@ -966,6 +966,82 @@ language_server 按 AgyService 的全套参数起（--kill-on-exit --link2symlin
 1. 系统 WebView 83 < main.js 需要的 98 -> 要在开发者选项切到 Chrome 138 / Huawei 114
 2. 老 rootfs 残留（全 600 那份）-> 标记改 `.rootfs-ok-v3`，装 r25 会自动重解
 
+### 第 10 层：我给空白检测写的三个 bug（r26 自我引入，真机复现）
+
+界面**其实早就渲染好了**。截图铁证：
+
+```
+探针: {"ok":true,"html":29328,"ua":"...Chrome/114.0.5735.196..."}
+                                    ↑ #root 里有 29328 字符
+console.error:
+  [plugins_fetch_failed] cloud conversations are not enabled for this user
+  Failed to fetch NUX configs: nuxes not supported for this auth method
+```
+
+那两条 error 是**未登录官方账号模式的正常 RPC 失败**，不影响渲染。
+用户描述"进去看到了 10 秒页面，然后报错"——页面是真的，是我的错误层盖上去的。
+
+三个 bug：
+
+**bug 1：8 秒只探一次。**
+LS 首屏要 10 秒以上（13MB bundle + 大量 RPC），8 秒探到的必然是空。
+→ 改成 2 秒一轮、最多 30 轮（60 秒）轮询。
+
+**bug 2：字符串比较没处理转义。**
+```java
+// evaluateJavascript 回传的是 JSON 字符串字面量：
+//   "{"ok":true,"html":29328}"
+value.contains(""ok":true")     // 永远 false，因为前面有反斜杠
+```
+→ 先 `replace("\"", """) ;\")` 反转义再判断。
+→ 写了桌面 JVM 单测，用真机回执原文喂进去，rendered=true / blank=false 全对。
+
+**bug 3：splash 在 loadUrl 后立刻淡出。**
+那 10 秒里 WebView 是白的/空的，用户看到一片黑。
+→ 改成 splain 留着显示"正在载入界面…"，轮询确认 #root 有内容才淡出。
+
+### 第 11 层：重试时旧 language_server 变孤儿，占着端口
+
+用户重试后报 `ERR_CONNECTION_RESET`。
+
+```
+Process.destroy() 只发 SIGTERM
+  -> proot 要靠 --kill-on-exit 去杀里面的 language_server
+  -> 但 proot 自己可能还没走完退出流程就被系统回收
+  -> language_server 变孤儿，继续占着 18092
+  -> 新 LS 绑端口失败静默退出
+  -> MainActivity 探活拿到孤儿实例的 200，以为就绪
+  -> WebView 连上去，对面 socket 已断 -> ERR_CONNECTION_RESET
+```
+
+三处修：
+```java
+// AgyService.stopAll()
+destroy() -> waitFor() -> 仍存活则 destroyForcibly() -> 再 waitFor()
+
+// MainActivity.boot()
+if (!AgyService.awaitPortFree(LS_HTTP_PORT, 4000)) { 明确报错 + 强停指引 }
+
+// MainActivity.restart()
+web.stopLoading(); web.loadUrl("about:blank");   // 别复用旧连接状态
+```
+
+### 第 12 层：过滤 javac 输出把真错误滤掉了
+
+本机没有 android.jar，`javac` 对每个 Android 符号都报 `cannot find symbol`。
+我为了看清真正的错，写了：
+
+```bash
+javac ... | grep -v 'cannot find symbol'
+```
+
+结果把 `MainActivity.java:302: cannot find symbol: variable View`
+（真的漏了 `import android.view.View;`）也一起滤掉了。CI 直接编译失败。
+
+**教训**：本地没有 android.jar 时，`javac` 的 cannot-find-symbol 输出**不可用于判断**。
+要么拿到 android.jar 真编译，要么写针对性的静态检查（只查 android.* 类型是否 import），
+不要整片 grep -v。
+
 ### 一句话结论
 
 ```
