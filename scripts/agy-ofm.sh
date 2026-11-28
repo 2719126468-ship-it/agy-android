@@ -9,7 +9,11 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 DF=/data/data/com.termux/files/usr/var/lib/proot-distro/containers/debian/rootfs
 PROXY="$HERE/scripts/ofm_gateway_proxy.py"
 LOG="$HERE/.ofm-gateway.log"
-LSPORT=${LS_PORT:-18091}
+# 注意：容器里那个 LS 的端口必须避开 APK 用的 18091/18092。
+# 两边撞端口时，APK 自己的 LS 绑不上就退出了，而 MainActivity 探活会拿到
+# 对方实例的 200，误以为就绪，然后加载一个 csrfToken 为空（或已被消耗）的
+# 页面 -> #root 空 -> 全黑。历史上就是这么翻的。
+LSPORT=${LS_PORT:-18391}
 GW=${OFM_LISTEN:-18950}
 
 ofm_key() {

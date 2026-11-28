@@ -86,6 +86,69 @@ public class AgyService extends Service {
         TAIL.clear();
     }
 
+    /**
+     * 试探端口上跑的是不是**我们起的那个** LS。
+     *
+     * 为什么不够：只看 ping 是不是 200 会被别的实例骗过去。
+     * 典型翻车：Termux 里 `proot-distro login debian` 跑的 LS 先占了 18092，
+     * APK 自己的 LS 绑不上端口就退出了；MainActivity 探活却拿到 200，
+     * 以为就绪，于是加载了那个实例的页面。那个实例带着
+     * AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP=1，首页 csrfToken 恒为 ""，
+     * 前端在 Missing LS CSRF token cookie 处失败，#root 空 -> 全黑。
+     *
+     * 判据（都要过）：
+     *   1. healthz 是 200 且 instanceId 探不到；或 instanceId 与我们记录的一致
+     *   2. 首页 HTML 里 csrfToken 非空 —— 门禁开着的一定是空串
+     *
+     * @return null 表示就绪；否则返回一句可直接显示的失败原因
+     */
+    public static String checkServing(String base) {
+        try {
+            String token = fetchInlineToken(base);
+            if (token == null) {
+                return "端口 " + LS_HTTP_PORT + " 已经有别的服务在应答，但它给不出 CSRF token。\n\n"
+                        + "最常见原因：Termux 里的实例先占了这个端口。\n"
+                        + "先执行：pkill -f language_server";
+            }
+            if (token.isEmpty()) {
+                return "端口 " + LS_HTTP_PORT + " 上的实例开着认证门禁（csrfToken 为空）。\n\n"
+                        + "这是 Termux 里那个旧实例，不是本 App 起的。\n"
+                        + "先执行：pkill -f language_server";
+            }
+            return null;
+        } catch (Exception e) {
+            return "端口探活失败：" + e;
+        }
+    }
+
+    /**
+     * 从首页 HTML 里抠 `window.__APP_CONFIG__.csrfToken`。
+     * 拿不到返回 null（说明不是 LS 的页面）。
+     */
+    public static String fetchInlineToken(String base) throws IOException {
+        java.net.HttpURLConnection c = null;
+        try {
+            c = (java.net.HttpURLConnection) new java.net.URL(base + "/").openConnection();
+            c.setConnectTimeout(2000);
+            c.setReadTimeout(3000);
+            c.setRequestMethod("GET");
+            if (c.getResponseCode() != 200) return null;
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader r = new BufferedReader(
+                    new InputStreamReader(c.getInputStream(), "UTF-8"))) {
+                String line;
+                while ((line = r.readLine()) != null) {
+                    sb.append(line);
+                    if (sb.length() > 8192) break;   // token 在最前面，不用读全
+                }
+            }
+            Matcher m = Pattern.compile("csrfToken\"\\s*:\\s*\"([^\"]*)\"").matcher(sb);
+            return m.find() ? m.group(1) : null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();

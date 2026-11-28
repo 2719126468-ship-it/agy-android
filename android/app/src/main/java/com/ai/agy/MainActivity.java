@@ -174,6 +174,14 @@ public class MainActivity extends Activity {
                     return;
                 }
 
+                // 端口 200 不等于「我们的 LS 起来了」——可能是 Termux 里
+                // 另一个实例占着同一端口。用 csrfToken 是否内联来判别。
+                String bad = AgyService.checkServing(base);
+                if (bad != null) {
+                    splash.showError("端口被别的实例占着", bad, this::restart);
+                    return;
+                }
+
                 // 直接开首页，不带 #t=。
                 // 服务端已关掉 AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP，
                 // 首页 HTML 里 window.__APP_CONFIG__.csrfToken 就是真 token，
