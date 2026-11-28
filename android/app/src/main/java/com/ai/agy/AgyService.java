@@ -129,7 +129,7 @@ public class AgyService extends Service {
                 proc = pb.start();
                 children.add(proc);
                 pipe(proc);
-                Log.i(TAG, "runtime started, pid=" + proc.pid());
+                Log.i(TAG, "runtime started, pid=" + pidOf(proc));
                 updateNotification("agy 运行中 · 端口 " + LS_HTTP_PORT);
 
                 int code = proc.waitFor();
@@ -140,6 +140,20 @@ public class AgyService extends Service {
                 updateNotification("启动失败：" + e.getMessage());
             }
         }, "agy-runtime").start();
+    }
+
+    /**
+     * Process.pid() 是 API 26+ 才有的，compileSdk 上虽然有，
+     * 但直接调会在低 minSdk 下被 lint/desugar 拦。用反射拿，拿不到就 -1。
+     */
+    private static long pidOf(Process p) {
+        try {
+            java.lang.reflect.Method m = Process.class.getMethod("pid");
+            Object v = m.invoke(p);
+            return v instanceof Long ? (Long) v : -1L;
+        } catch (Exception e) {
+            return -1L;
+        }
     }
 
     /**
