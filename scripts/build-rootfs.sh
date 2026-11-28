@@ -29,6 +29,10 @@ for f in /bin/bash /bin/sh /usr/bin/dpkg; do
 done
 echo "  base ok"
 
+# debootstrap 用 sudo 跑的，文件属 root。后面所有 echo > 文件都要写权限，
+# 干脆整棵树交还给当前用户（打包时再用 --owner=0 改回去）。
+sudo chown -R "$(id -u):$(id -g)" "$ROOTFS"
+
 echo "==> 2/5 下载 Packages 索引"
 for comp in main; do
   curl -fsSL --retry 3 "$MIRROR/dists/$SUITE/$comp/binary-arm64/Packages.xz" -o "$WORK/P-$comp.xz" || \
@@ -168,7 +172,7 @@ printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > "$ROOTFS/etc/resolv.conf"
 printf "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost\n" > "$ROOTFS/etc/hosts"
 rm -f "$ROOTFS/etc/mtab"
 
-sudo rm -rf "$ROOTFS"/var/cache/apt/* \
+rm -rf "$ROOTFS"/var/cache/apt/* \
             "$ROOTFS"/var/lib/apt/lists/* \
             "$ROOTFS"/usr/share/doc/* \
             "$ROOTFS"/usr/share/man/* \
@@ -176,7 +180,7 @@ sudo rm -rf "$ROOTFS"/var/cache/apt/* \
             "$ROOTFS"/usr/share/lintian \
             "$ROOTFS"/tmp/* \
             "$ROOTFS"/var/log/* 2>/dev/null || true
-sudo mkdir -p "$ROOTFS/root/agy-ofm" "$ROOTFS/root/.config/antigravity"
+mkdir -p "$ROOTFS/root/agy-ofm" "$ROOTFS/root/.config/antigravity"
 
 for f in /bin/bash /usr/bin/env /usr/bin/python3; do
   [ -e "$ROOTFS$f" ] && echo "  ok   $f" || { echo "  FAIL $f"; exit 1; }
@@ -186,8 +190,7 @@ du -sh "$ROOTFS"
 
 echo "==> 5/5 打包"
 cd "$OUT"
-sudo tar -czf rootfs.tar.gz -C rootfs .
-sudo chown "$(id -u):$(id -g)" rootfs.tar.gz
+tar --owner=0 --group=0 --numeric-owner -czf rootfs.tar.gz -C rootfs .
 ls -lh rootfs.tar.gz
 rm -rf "$WORK"
 echo "DONE"
