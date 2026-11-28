@@ -59,9 +59,18 @@ GEM_PROXY    = os.environ.get("GEMINI_PROXY", "http://yg:qTBh2BEjLk6y9sYLBZH1nw@
 # 所以默认只留实测通的这 5 个。要加别的，设 GEMINI_API_MODELS 环境变量。
 GEM_API_MODELS = [x for x in os.environ.get(
     "GEMINI_API_MODELS",
+    "gemini-4-hydrogen,"
     "gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-3.1-flash-lite-preview,"
     "gemini-3.5-flash-lite,gemini-flash-lite-latest"
 ).split(",") if x]
+
+# gemini-4 家族实测（2026-11-29）：
+#   gemini-4-hydrogen  OK   能跑，返回正常，带思考
+#   gemini-4-argon     429  limit: 0 —— free tier 对这个模型的每日配额上限
+#   gemini-4-carbon    429  就是 0，不是"用完"，是"无权"
+#   gemini-4-neon      429  同款
+# 这三个要开 billing 才有额度。hydrogen 是唯一在免费档可用的 4 代模型，
+# 所以放在默认列表第一位。
 
 
 def gem_key():

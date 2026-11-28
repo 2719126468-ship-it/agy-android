@@ -142,9 +142,14 @@ public final class Payload {
         // 其中 trae 全系列 34 个都通，免费那批只有 10 个能用。
         // 之前默认的 kilo-auto/free、openrouter/free 都在失败的 125 个里，
         // 这就是「模型总是出错」的直接原因。
+        // 档位选实测能跑的：
+        //   FLASH      trae/Doubao-Seed-Code      字节渠道，带思考
+        //   FLASH_LITE trae/glm-5.3-flash         轻量
+        //   PRO        gemini-api/gemini-4-hydrogen  唯一在免费档可用的 4 代
+        // 其余 gemini-4-{argon,carbon,neon} 是 limit:0（free tier 无权，要开 billing）。
         b.append("  export AGY_LLM_GATEWAY_TIER_FLASH=${TIER_FLASH:-trae/Doubao-Seed-Code}" + NL);
         b.append("  export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${TIER_LITE:-trae/glm-5.3-flash}" + NL);
-        b.append("  export AGY_LLM_GATEWAY_TIER_PRO=${TIER_PRO:-trae/DeepSeek-V4-Pro}" + NL);
+        b.append("  export AGY_LLM_GATEWAY_TIER_PRO=${TIER_PRO:-gemini-api/gemini-4-hydrogen}" + NL);
         b.append("  echo \"[start] gateway mode (our-free-model)\" " + NL);
         b.append("else" + NL);
         b.append("  # 官方账号模式：不设 AGY_LLM_GATEWAY_*，UI 里出现完整 Gemini 模型列表" + NL);
