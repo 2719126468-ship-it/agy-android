@@ -124,7 +124,19 @@ public class MainActivity extends Activity {
         web.setBackgroundColor(SplashView.BG);
         // Accept-Language 决定 LS 的本地化资源挑哪个语言包（日期/数字格式、
         // 部分 UI 文案走它，和 VSCODE_NLS_CONFIG 是两条独立通道，都要给）。
-        web.getSettings().setAcceptLanguage("zh-CN,zh;q=0.9,en;q=0.5");
+        //
+        // 注意：WebSettings.setAcceptLanguage 是 API 30 才有的方法，
+        // 而 minSdk 是 29，直接调会在 29 上 NoSuchMethodError、在编译期
+        // 就报 cannot find symbol（本地 javac 因为没 android.jar 漏掉了这个错，
+        // CI 直接卡在 compileReleaseJavaWithJavac）。所以走反射并吞掉异常：
+        // 拿不到就算了，NLS 注入那条路仍然生效。
+        try {
+            android.webkit.WebSettings.class
+                    .getMethod("setAcceptLanguage", String.class)
+                    .invoke(web.getSettings(), "zh-CN,zh;q=0.9,en;q=0.5");
+        } catch (Throwable ignored) {
+            // API 29：没有这个方法，语言靠 NLS_SETUP_JS 覆盖
+        }
         web.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
