@@ -62,44 +62,55 @@ cmd_up() {
 }
 
 cmd_url() {
-  python3 - "$DF" "$LSPORT" <<'PY'
-import json, os, sys, urllib.request, glob
-df, https_port = sys.argv[1], sys.argv[2]
+  # 端口不再写死：LS 的 --http_server_port 会被环境变量覆盖，
+  # 实际情况可能是 18092 / 18392 / 任何值。直接从发现文件里找活的那个。
+  python3 - "$DF" <<'PY'
+import glob, json, os, sys, urllib.request
 
-cands = []
-for f in glob.glob(f"{df}/root/.gemini/antigravity/daemon/hub_*.json"):
+df = sys.argv[1]
+daemon = os.path.join(df, "root/.gemini/antigravity/daemon")
+
+best = []
+for f in glob.glob(os.path.join(daemon, "hub_*.json")):
     try:
         d = json.load(open(f))
+        port = int(d.get("httpPort") or 0)
+        csrf = d["csrfToken"]
     except Exception:
         continue
-    if str(d.get("httpsPort")) == str(https_port):
-        cands.append((os.path.getmtime(f), d))
-if not cands:
-    print("!! 没找到 httpsPort=%s 的发现文件" % https_port)
+    # 用 / 能不能 200 判断这个端口是不是活的
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as r:
+            if r.status != 200:
+                continue
+    except Exception:
+        continue
+    best.append((os.path.getmtime(f), port, csrf, d.get("httpsPort")))
+
+if not best:
+    print("!! 没有活着的 language_server")
+    print("   先起：bash ~/agy-android/scripts/start-ls.sh")
     raise SystemExit(1)
 
-d = max(cands, key=lambda x: x[0])[1]
-http_port, csrf = d["httpPort"], d["csrfToken"]
+best.sort(key=lambda x: x[0])
+_, port, csrf, https_port = best[-1]
 
-# 注意：认证必须带 Origin，否则 /auth 返回 Forbidden Origin
 req = urllib.request.Request(
-    f"http://127.0.0.1:{http_port}/auth/mint", data=b"{}", method="POST",
+    f"http://127.0.0.1:{port}/auth/mint", data=b"{}", method="POST",
     headers={"Content-Type": "application/json",
              "x-codeium-csrf-token": csrf,
-             "Origin": f"http://127.0.0.1:{http_port}"})
+             "Origin": f"http://127.0.0.1:{port}"})
 try:
     tok = json.load(urllib.request.urlopen(req, timeout=10))["bootstrapToken"]
 except Exception as e:
-    print("!! LS 没在 %s 上回话（%s）" % (http_port, e))
-    print("   先起：bash ~/agy-android/scripts/agy-ofm.sh up")
+    print("!! mint 失败: %s" % e)
     raise SystemExit(1)
 
 print()
 print("  浏览器 / WebView 打开这个（HTTP，不会有证书告警）：")
-print("    http://127.0.0.1:%s/#t=%s" % (http_port, tok))
+print("    http://127.0.0.1:%s/#t=%s" % (port, tok))
 print()
-print("  HTTPS（自签证书，只给 gRPC 用，浏览器会拦）：")
-print("    https://127.0.0.1:%s/" % https_port)
+print("  HTTPS（自签证书，浏览器会拦）: https://127.0.0.1:%s/" % https_port)
 print("  CSRF: %s" % csrf)
 PY
 }
