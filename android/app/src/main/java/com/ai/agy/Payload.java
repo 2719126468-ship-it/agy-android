@@ -94,31 +94,51 @@ public final class Payload {
         b.append("HTTP_PORT=${LS_HTTP_PORT:-18092}" + NL);
         b.append("HTTPS_PORT=${LS_HTTPS_PORT:-18091}" + NL);
         b.append("OFM_UP=${OFM_UPSTREAM:-http://127.0.0.1:18901}" + NL);
+        // 上游 key。Channel Pack 网关（8326）和 forward（18901）都要 Bearer。
+        // AgyService 通过环境变量传进来；/root/agy-ofm/key 是手工写入的兜底。
+        b.append("OFM_K=${OFM_KEY:-}" + NL);
+        b.append("if [ -z \"$OFM_K\" ] && [ -s /root/agy-ofm/key ]; then" + NL);
+        b.append("  OFM_K=$(cat /root/agy-ofm/key)" + NL);
+        b.append("fi" + NL);
         b.append("mkdir -p /root/.config/antigravity" + NL);
         b.append("export XDG_CONFIG_HOME=/root/.config" + NL + NL);
 
-        // 上游可达性探测：决定走免费网关还是官方账号
-        b.append("# 检测 our-free-model 上游 18901" + NL);
+        // 上游选择：两个网关的模型数量差两个数量级。
+        //
+        //   18901  our-free-model 的 forward 网关，只有免费车道   47 个模型
+        //   8326   Channel Pack 网关，含 cline / qoder / trae /
+        //          codearts 等 13 个账号渠道                  1533 个模型
+        //
+        // 之前只探 18901，agy 里永远只看到那 47 个免费模型；而它们
+        // 大多数又被上游按出口 IP 限流（HTTP 429 "Free usage limit"），
+        // 用户看到的现象就是「模型总是出错」。所以优先探 8326。
+        b.append("# 优先探测 Channel Pack 网关 8326，退到 forward 18901" + NL);
+        // 一行写完：Python 的 -c 参数里如果有换行，在 shell 里会被当成
+        // 语句结束，整个 start.sh 直接语法错。
+        b.append("probe_port() { python3 -c \"import socket,sys; s=socket.socket(); s.settimeout(1.5); sys.exit(0 if s.connect_ex(('127.0.0.1', int(sys.argv[1])))==0 else 1)\" $1 2>/dev/null; }" + NL);
         b.append("GW_OK=0" + NL);
+        b.append("GW_TARGET=$OFM_UP" + NL);
         b.append("if [ -f /root/agy-ofm/ofm_gateway_proxy.py ]; then" + NL);
-        b.append("  if python3 -c \"import socket,sys;" + NL);
-        b.append("s=socket.socket();s.settimeout(1.5);" + NL);
-        b.append("sys.exit(0 if s.connect_ex(('127.0.0.1',18901))==0 else 1)\" 2>/dev/null; then" + NL);
-        b.append("    GW_OK=1" + NL);
+        b.append("  if probe_port 8326; then" + NL);
+        b.append("    GW_OK=1; GW_TARGET=http://127.0.0.1:8326" + NL);
+        b.append("  elif probe_port 18901; then" + NL);
+        b.append("    GW_OK=1; GW_TARGET=http://127.0.0.1:18901" + NL);
         b.append("  fi" + NL);
         b.append("fi" + NL + NL);
 
         b.append("if [ \"$GW_OK\" = \"1\" ]; then" + NL);
         b.append("  pkill -f ofm_gateway_proxy.py 2>/dev/null" + NL);
-        b.append("  OFM_LISTEN=$GW_PORT OFM_UPSTREAM=$OFM_UP nohup \\" + NL);
+        b.append("  OFM_LISTEN=$GW_PORT OFM_UPSTREAM=$GW_TARGET OFM_KEY=$OFM_K nohup \\" + NL);
         b.append("    python3 /root/agy-ofm/ofm_gateway_proxy.py \\" + NL);
         b.append("    >>/root/agy-ofm/gateway.log 2>&1 &" + NL);
         b.append("  sleep 2" + NL);
         b.append("  export AGY_LLM_GATEWAY_URL=http://127.0.0.1:$GW_PORT/v1" + NL);
         b.append("  export AGY_LLM_GATEWAY_WIRE_PROTOCOL=openai" + NL);
-        b.append("  export AGY_LLM_GATEWAY_API_KEY=${OFM_KEY:-ofm-local}" + NL);
-        b.append("  export AGY_LLM_GATEWAY_TIER_FLASH=${TIER_FLASH:-kilo-auto/free}" + NL);
-        b.append("  export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${TIER_LITE:-openrouter/free}" + NL);
+        b.append("  export AGY_LLM_GATEWAY_API_KEY=$OFM_K" + NL);
+        // 默认档位改用渠道模型。免费车道那批（kilo-auto/free、openrouter/free）
+        // 在很多出口已经被限流到不可用，实测返回 429 "Free usage limit reached"。
+        b.append("  export AGY_LLM_GATEWAY_TIER_FLASH=${TIER_FLASH:-trae/Doubao-Seed-Code}" + NL);
+        b.append("  export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${TIER_LITE:-cline/cline-free/nemotron-3.5-super-vl}" + NL);
         b.append("  export AGY_LLM_GATEWAY_TIER_PRO=${TIER_PRO:-moonshotai/kimi-k3.1-pro}" + NL);
         b.append("  echo \"[start] gateway mode (our-free-model)\" " + NL);
         b.append("else" + NL);

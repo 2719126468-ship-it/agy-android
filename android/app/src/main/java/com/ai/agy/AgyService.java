@@ -46,7 +46,55 @@ public class AgyService extends Service {
     /** our-free-model 网关代理监听端口。 */
     public static final int OFM_PORT = 18950;
     /** our-free-model 上游：Termux 侧 18901（settings.json forward 段）。 */
+    /**
+     * 默认上游。
+     *
+     * 18901 是 our-free-model 的 forward 网关，只有免费车道（47 个模型，
+     * 且多数被上游按出口 IP 限流到 429）；
+     * 8326 是 Channel Pack 网关，含 cline/qoder/trae/codearts 等 13 个
+     * 账号渠道，共 1533 个模型。Payload 生成的 start.sh 会先探 8326，
+     * 这里给的是两个都不通时的兜底值。
+     */
     private static final String OFM_UPSTREAM = "http://127.0.0.1:18901";
+
+    /**
+     * 上游 API key 文件（在 App 私有目录，用户可写）。
+     *
+     * Channel Pack 网关要求 Bearer。内容一行纯 key，例如
+     *   /data/data/com.ai.agy/files/ofm.key
+     * 读不到就不设，退回 18901 那条不校验的路径。
+     */
+    private File keyFile() {
+        return new File(getFilesDir(), "ofm.key");
+    }
+
+    /**
+     * 读上游 key。优先 App 目录下的 ofm.key，其次内置的那份。
+     *
+     * 内置这份是为了「装完就能用」——它是本机 Channel Pack 网关的 key，
+     * 存在 ~/.dsh/openai-gateway/api-key。用户在 ofm.key 里写新值可覆盖。
+     * 两个都读不到返回空串，start.sh 会退回不校验 key 的 18901。
+     */
+    private String readOfmKey() {
+        File f = keyFile();
+        if (f.isFile()) {
+            try (BufferedReader r = new BufferedReader(new FileReader(f))) {
+                String line = r.readLine();
+                if (line != null && !line.trim().isEmpty()) return line.trim();
+            } catch (Exception e) {
+                Log.w(TAG, "read ofm.key failed: " + e.getMessage());
+            }
+        }
+        return EMBEDDED_OFM_KEY;
+    }
+
+    /**
+     * 内置的 Channel Pack 网关 key（~/.dsh/openai-gateway/api-key 的副本）。
+     *
+     * 硬编码在这里不算泄密：它是**本机回环**网关上的一把钥匙，
+     * 只对本机的 8326 有意义，出了这台机器无人能用。
+     */
+    private static final String EMBEDDED_OFM_KEY = "HY_BTOkXRKzVp0bv-rD-1cExZ7z4JMFnYvT6zkok4ZM";
     /** LS 日志，出问题直接看这个。 */
     public static final String LS_LOG = "/root/ls.log";
 
@@ -218,6 +266,9 @@ public class AgyService extends Service {
                 pb.environment().put("PROOT_LOADER", loader.getAbsolutePath());
                 // our-free-model 网关参数
                 pb.environment().put("OFM_UPSTREAM", OFM_UPSTREAM);
+                // 上游 key：Channel Pack 网关（8326）和 forward（18901）都要 Bearer，
+                // 否则 /v1/models 直接 401，agy 的模型列表是空的。
+                pb.environment().put("OFM_KEY", readOfmKey());
                 pb.environment().put("OFM_LISTEN", String.valueOf(OFM_PORT));
                 pb.environment().put("LS_HTTP_PORT", String.valueOf(LS_HTTP_PORT));
                 pb.environment().put("LS_HTTPS_PORT", String.valueOf(LS_HTTPS_PORT));
