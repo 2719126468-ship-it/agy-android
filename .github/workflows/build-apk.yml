@@ -39,73 +39,27 @@ env:
 jobs:
   # ───────────────────────────────────────────────
   # 1. Debian rootfs（PRoot 用）
+  #
+  # 不用 debootstrap：它第二步要 chroot 进 arm64 跑 apt，靠 qemu binfmt。
+  # GitHub Runner 是容器，binfmt 注册经常静默失败，报错只有 "exit code 1"。
+  # 这里全程不执行 any guest 二进制：解官方 cloud 镜像 + dpkg-deb 离线抽包。
   # ───────────────────────────────────────────────
   rootfs:
     name: Build Debian rootfs (${{ inputs.rootfs_variant }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
       - name: Install host deps
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq debootstrap qemu-user-static binfmt-support xz-utils rsync
+          sudo apt-get install -y -qq xz-utils
 
-      - name: Register binfmt for arm64
-        run: |
-          sudo update-binfmts --enable qemu-aarch64 || true
-          ls /proc/sys/fs/binfmt_misc/ | grep -i aarch64 || true
-
-      - name: debootstrap arm64 bookworm
+      - name: Build rootfs (no chroot, no qemu)
         run: |
           set -euo pipefail
-          ROOTFS="${{ github.workspace }}/out/rootfs"
-          sudo mkdir -p "$ROOTFS"
-          sudo debootstrap --arch=arm64 --variant=minbase \
-            --include=ca-certificates,curl,git,python3,python3-pip,python3-venv,nodejs,npm,openssl,procps \
-            bookworm "$ROOTFS" https://deb.debian.org/debian
-
-      - name: Install agy runtime deps inside rootfs
-        run: |
-          set -euo pipefail
-          ROOTFS="${{ github.workspace }}/out/rootfs"
-          VARIANT="${{ inputs.rootfs_variant }}"
-          sudo cp /usr/bin/qemu-aarch64-static "$ROOTFS/usr/bin/" || true
-          sudo mount --bind /dev  "$ROOTFS/dev"
-          sudo mount --bind /proc "$ROOTFS/proc"
-          sudo mount --bind /sys  "$ROOTFS/sys"
-
-          if [ "$VARIANT" = "full" ]; then
-            EXTRA="build-essential clang lld cmake pkg-config libssl-dev rustc cargo golang ripgrep fd-find jq unzip wget"
-          else
-            EXTRA="ripgrep jq unzip wget less"
-          fi
-
-          sudo chroot "$ROOTFS" /bin/bash -c "
-            set -eux
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get update -qq
-            apt-get install -y -qq $EXTRA
-            apt-get clean
-            rm -rf /var/lib/apt/lists/*
-          "
-
-          sudo umount "$ROOTFS/sys"  "$ROOTFS/proc" "$ROOTFS/dev" || true
-
-      - name: Trim rootfs
-        run: |
-          set -euo pipefail
-          ROOTFS="${{ github.workspace }}/out/rootfs"
-          sudo rm -rf "$ROOTFS"/var/cache/apt/* "$ROOTFS"/usr/share/doc/* "$ROOTFS"/usr/share/man/* "$ROOTFS"/usr/share/info/* "$ROOTFS"/tmp/* "$ROOTFS"/usr/bin/qemu-aarch64-static
-          sudo du -sh "$ROOTFS"
-
-      - name: Pack rootfs
-        run: |
-          set -euo pipefail
-          cd "${{ github.workspace }}/out"
-          sudo tar -czf rootfs.tar.gz -C rootfs .
-          ls -lh rootfs.tar.gz
+          bash scripts/build-rootfs.sh "${{ github.workspace }}/out" "${{ inputs.rootfs_variant }}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -114,7 +68,7 @@ jobs:
           retention-days: 3
 
   # ───────────────────────────────────────────────
-  # 2. 取 agy CLI（Linux arm64）
+  # 2. 取 agy language_server（官方 Hub 包里的真 CLI 后端）
   # ───────────────────────────────────────────────
   agy:
     name: Fetch agy language_server
