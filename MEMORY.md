@@ -503,6 +503,133 @@ LS pid 25607   -> http://127.0.0.1:41519/   https://127.0.0.1:18091/
   `android.bundle.enableUncompressedNativeLibs=false` 或走 split APK
 ---
 
+
+---
+
+## 5.6 证书问题与 CI 构建（2026-11-28 续）
+
+### 「证书不安全」的真正原因
+
+`language_server` 开两个端口：
+
+```
+https_server_port  自签证书 -> WebView 直接 onReceivedSslError 硬拦，没有「继续前往」按钮
+http_server_port   同一份 UI -> 完全够用
+```
+
+所以 APK 侧不该用 HTTPS。`--http_server_port 18092` 固定下来，
+WebView 打开 `http://127.0.0.1:18092/#t=<bootstrapToken>`。
+
+实测 18092 上：
+
+```
+/                       200   3950 字节（index.html）
+/main.js                200   13177377 字节  <- 真正的界面在这
+/jetbox.css             200   95543
+/compiled_tailwind.css  200   399119
+/auth/mint  POST  x-codeium-csrf-token -> {"bootstrapToken":"..."}
+/auth       POST  {"bootstrapToken":"..."} -> {"sessionToken":"..."}
+```
+
+**认证必须带 Origin 头**，否则 `/auth` 直接 `Forbidden Origin`：
+
+```bash
+curl -X POST http://127.0.0.1:18092/auth \
+  -H "Content-Type: application/json" \
+  -H "Origin: http://127.0.0.1:18092" \
+  -d '{"bootstrapToken":"<T>"}'
+# -> {"sessionToken":"<csrf>"}
+```
+
+拿到 sessionToken 之后所有 RPC 用它当 `x-codeium-csrf-token`。
+
+### 功能与原版一致吗
+
+Web UI 就是 Electron 窗口里加载的那一份（`/main.js` 13MB，从二进制内嵌 assets 发出）。
+Electron 专属能力只有 10 处 `window.agy*` 桥接，都是浏览器视图相关：
+
+```
+window.agyBrowserSetInspectMode / SetCommentAnchors / ClearSelection
+window.agyBrowserScrollToCommentAnchor / SelectionWatcherInstalled
+window.agyComputerPreview
+```
+
+这些在 Web 模式下前端已经做了存在性判断（`window.agyXxx ? ... : false`），
+缺失只是「浏览器检查器 / 评论锚点」不可用，对话、agent、文件、终端、skill 全部照常。
+
+### CI 从全是坑到能出包
+
+`build-apk.yml` 依次踩了这些：
+
+| 坑 | 表现 | 修法 |
+|----|------|------|
+| 表达式写错 | 20 处 `${ expr }}` | 统一成 `${{ expr }}` |
+| tar 管道 | `tar -tzf ... | grep -q` 在 pipefail 下 SIGPIPE，整步 exit 2 | 先落盘再 grep |
+| artifact 路径 | `out/agy` 已被删 | 改成 `out/bin` |
+| debootstrap | 第二段 chroot 要 qemu binfmt，容器 Runner 里静默失败 | 见下 |
+| setup-android@v3 | Failed to find package tools（包已下架） | 用 runner 预装 SDK |
+| versionCode | 空串 as Integer -> Value is null | 过滤空串回退 1 |
+| Process.pid() | API 26+，编译期 cannot find symbol | 改反射 |
+
+**rootfs 最终方案**（`scripts/build-rootfs.sh`）：
+
+```
+1. debootstrap --foreign --arch=arm64   只解 base，不 chroot
+2. 下载 Packages.xz，自己解析依赖闭包（Python 递归 Depends/Pre-Depends）
+3. 逐个 curl .deb + dpkg-deb -x        从不执行任何 aarch64 二进制
+4. chown -R 当前用户                   debootstrap 是 sudo 跑的
+5. tar --owner=0 --group=0 -czf        PRoot 里看起来是 root
+```
+
+实测：62666 个包索引 -> 闭包 90 个 -> 解包 90 个失败 0，rootfs 82MB (tar.gz)。
+
+### PRoot 打进 APK 的关键
+
+Android 只解 `nativeLibraryDir` 里名字形如 `lib*.so` 的文件，
+而且 linker 按 `DT_NEEDED` 精确查找。Termux 的 proot 链的是 `libtalloc.so.2`，
+这个名字会被 aapt 丢掉。
+
+```
+libproot.so        <- usr/bin/proot
+libproot-loader.so <- usr/libexec/proot/loader
+libtalloc.so       <- usr/lib/libtalloc.so.2.5.0（改名）
+libandroid-shmem.so
+```
+
+并且把 `libproot.so` 里的 `DT_NEEDED` 字节串 `libtalloc.so.2` 改成 `libtalloc.so`
+（`scripts/patch-proot-needed.py`，原地 3 字节替换，不改 ELF 结构）。
+
+### 启动 proot 的三个必踩条件
+
+1. **清空环境变量**。Termux 里有 `LD_PRELOAD=libtermux-exec-ld-preload.so`，
+   继承进去 proot 会 execve 失败。`pb.environment().clear()` 后只放 PATH/HOME/TERM/LANG。
+2. **`PROOT_LOADER` 指向改名后的 loader**，否则 proot 找 `/.../libexec/proot/loader` 找不到。
+3. **cwd 必须在 rootfs 里** + `--rootfs=.`。用绝对路径在 PRoot 下有绑定问题。
+
+### CI 产物
+
+```
+run 46125711165 全绿
+  rootfs           84321236 字节
+  agy-cli          86171645 字节  (language_server 213MB 压缩后)
+  agy-android-apk 172430662 字节 -> app-release.apk
+```
+
+assets 里放的是：
+
+```
+language_server      213M
+rootfs.tar.gz         82M
+ofm_gateway_proxy.py
+agy.version
+```
+
+### 下载 artifact 的坑
+
+`gh run download` 在这个出口下会卡住不动（一直 3.5K）。
+改用 `gh api .../artifacts/<id>/zip > dl/apk.zip` 能流式落盘，速度仍受出口限制。
+---
+
 ## 6. agy 官网设计 token（全部实测提取）
 
 来源：`antigravity.google/_astro/index.Dh-ZKCTy.css` + `agy_home.html` 内联样式
