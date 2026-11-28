@@ -144,6 +144,46 @@ public final class TarExtractor {
             beginSkip(0);
             return;
         }
+        // Debian bookworm 是 usrmerge：/bin -> usr/bin、/lib -> usr/lib 全是软链接。
+        // 不处理 2/1 的话 /bin/bash 根本不存在，proot 起不来。
+        if (type == 50) {           // 2: 符号链接
+            String link = str(header, 157, 100);
+            File parent = target.getParentFile();
+            if (parent != null) parent.mkdirs();
+            // 目标可能已存在（重复解包），先删
+            if (target.exists() || isSymlink(target)) {
+                target.delete();
+            }
+            try {
+                java.nio.file.Files.createSymbolicLink(
+                        target.toPath(), java.nio.file.Paths.get(link));
+            } catch (Exception e) {
+                // 不支持软链的文件系统（极少）：退化成空文件先保底
+                new FileOutputStream(target).close();
+            }
+            beginSkip(0);
+            return;
+        }
+        if (type == 49) {           // 1: 硬链接
+            String link = str(header, 157, 100);
+            File src = safeResolve(link);
+            File parent = target.getParentFile();
+            if (parent != null) parent.mkdirs();
+            if (target.exists() || isSymlink(target)) {
+                target.delete();
+            }
+            try {
+                java.nio.file.Files.createLink(target.toPath(), src.toPath());
+            } catch (Exception e) {
+                // 跨文件系统硬链不行就复制
+                try {
+                    java.nio.file.Files.copy(src.toPath(), target.toPath());
+                } catch (Exception ignored) {
+                }
+            }
+            beginSkip(0);
+            return;
+        }
         if (type == 48 || type == 55) {  // 0/7: 普通文件
             File parent = target.getParentFile();
             if (parent != null) parent.mkdirs();
@@ -157,6 +197,16 @@ public final class TarExtractor {
         beginSkip(size);
     }
 
+
+    /** 不走链接判断的存在检查（exists() 会因为断链返回 false）。 */
+    private static boolean isSymlink(File f) {
+        try {
+            return java.nio.file.Files.isSymbolicLink(f.toPath());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     private void beginSkip(long size) {
         cur = null;
         remain = 0;
@@ -166,11 +216,42 @@ public final class TarExtractor {
         state = (padSkip == 0) ? S_HEADER : S_PAD;
     }
 
+    /**
+     * 把 tar 里的相对路径解成目标文件，并拒掉越界。
+     *
+     * 不能用 getCanonicalFile()：
+     *   Debian bookworm 是 usrmerge，/bin -> usr/bin、/lib -> usr/lib 全是软链接。
+     *   tar 解包到一半时，这些链接或尚未建立、或指向尚不存在的目标，
+     *   canonicalize 会报 "File name too long"（Android 对链接循环的应对）或直接失败。
+     *
+     * 这里只做字符串层的 . 与 .. 归一化，不碰文件系统。
+     */
     private File safeResolve(String name) throws IOException {
-        File f = new File(dest, name).getCanonicalFile();
-        String base = dest.getCanonicalPath();
-        if (!f.getPath().equals(base) && !f.getPath().startsWith(base + File.separator)) {
-            throw new IOException("tar 里有越界路径: " + name);
+        // tar 里的路径可能带 "./" 前缀
+        String n = name;
+        while (n.startsWith("./")) n = n.substring(2);
+        if (n.startsWith("/")) n = n.substring(1);
+
+        // 逐段归一化：丢空段与 "."，".." 弹栈
+        java.util.ArrayDeque<String> parts = new java.util.ArrayDeque<>();
+        for (String seg : n.split("/")) {
+            if (seg.isEmpty() || seg.equals(".")) continue;
+            if (seg.equals("..")) {
+                if (parts.isEmpty()) {
+                    throw new IOException("tar 里有越界路径: " + name);
+                }
+                parts.removeLast();
+            } else {
+                parts.addLast(seg);
+            }
+        }
+        if (parts.isEmpty()) {
+            return dest;
+        }
+
+        File f = dest;
+        for (String seg : parts) {
+            f = new File(f, seg);
         }
         return f;
     }
