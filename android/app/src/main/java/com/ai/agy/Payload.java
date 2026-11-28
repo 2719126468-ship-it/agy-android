@@ -147,8 +147,8 @@ public final class Payload {
         //   FLASH_LITE trae/glm-5.3-flash         轻量
         //   PRO        gemini-api/gemini-4-hydrogen  唯一在免费档可用的 4 代
         // 其余 gemini-4-{argon,carbon,neon} 是 limit:0（free tier 无权，要开 billing）。
-        b.append("  export AGY_LLM_GATEWAY_TIER_FLASH=${TIER_FLASH:-trae/Doubao-Seed-Code}" + NL);
-        b.append("  export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${TIER_LITE:-trae/glm-5.3-flash}" + NL);
+        b.append("  export AGY_LLM_GATEWAY_TIER_FLASH=${TIER_FLASH:-trae/deepseek-v4.1-flash}" + NL);
+        b.append("  export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${TIER_LITE:-gemini-web}" + NL);
         b.append("  export AGY_LLM_GATEWAY_TIER_PRO=${TIER_PRO:-gemini-api/gemini-4-hydrogen}" + NL);
         b.append("  echo \"[start] gateway mode (our-free-model)\" " + NL);
         b.append("else" + NL);

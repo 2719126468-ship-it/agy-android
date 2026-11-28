@@ -57,6 +57,37 @@ GEM_PROXY    = os.environ.get("GEMINI_PROXY", "http://yg:qTBh2BEjLk6y9sYLBZH1nw@
 #   000/503  3.5-flash / 3.6 / 3.7 / 3.8 / flash-latest  上游超时或不可用
 #
 # 所以默认只留实测通的这 5 个。要加别的，设 GEMINI_API_MODELS 环境变量。
+# ── GPT 网页反代 ───────────────────────────────────────────────────────────
+#
+# 127.0.0.1:18940 是 ~/gpt-proxy（ChatGPT 网页 + CDP 驱动）。
+# 免费号只有 gpt-5.6-luna 能用，terra 仅 Codex 场景。
+#
+# 工具调用要特别注意：free 账号不支持 MCP，直白说"你有工具"会被安全对齐
+# 100% 拒绝。gpt-proxy 那边已经把它包成**角色扮演**（"你现在是一台 Termux
+# 虚拟终端…"），并且强制要求：
+#   1. 角色设定必须拼在 prompt **最前面** —— 放在问题之后会失败，因为模型
+#      先读到问题就形成"我没有工具"的判断，再看角色设定也改不回来
+#   2. 工具数上限 8 个（完整 schema 展开超 5 万字符，网页输入框塞不下 -> 502）
+#   3. prompt 上限 4000 字
+# 这些约束在 gpt-proxy 侧实现，我们这边只要**别把 tools 塞爆**就行。
+GPT_BASE = os.environ.get("GPT_PROXY_BASE", "http://127.0.0.1:18940")
+GPT_MODELS = [x for x in os.environ.get(
+    "GPT_MODELS", "gpt-5.6-luna,gpt-auto"
+).split(",") if x]
+# gpt-proxy 的输入框限制，超了会 502。这里先截断再发。
+GPT_MAX_TOOLS = int(os.environ.get("GPT_MAX_TOOLS", "8"))
+GPT_MAX_CHARS = int(os.environ.get("GPT_MAX_CHARS", "4000"))
+
+# ── 商汤 SenseNova（raccoon 渠道）─────────────────────────────────────────
+# 走渠道网关 8326，模型 id 是 raccoon/... 前缀。
+# 限额但能用，放在列表里当补充档。
+RACCOON_MODELS = [x for x in os.environ.get(
+    "RACCOON_MODELS",
+    "raccoon/sn-sensenova-6-8-flash,raccoon/sn-glm-5-3-flash,"
+    "raccoon/sn-deepseek-v4-1-flash-1017,raccoon/sn-kimi-k3-1-pro,"
+    "raccoon/sn-qwen4-max,raccoon/sn-glm-5-3,raccoon/sn-sensenova-6-8-flash-lite"
+).split(",") if x]
+
 GEM_API_MODELS = [x for x in os.environ.get(
     "GEMINI_API_MODELS",
     "gemini-4-hydrogen,"
@@ -178,6 +209,13 @@ def gem_web_chat(body: bytes):
     sys.path.insert(0, GEM_WEB_DIR)
     import gweb_gemini as gw  # noqa: E402
     ck = gw.load_cookies()
+    # 会话状态先判一下，把"cookie 过期"和"网络问题"区分开 ——
+    # 否则 agy 里只会看到一句 502，根本不知道要去重新导 cookie。
+    if "__Secure-1PSIDTS" not in ck:
+        raise RuntimeError(
+            "gemini-web 会话无法续期：cookie 里缺 __Secure-1PSIDTS。"
+            "；这条 cookie 约 3 小时后就不够用（当前这份导出于 11-28 13:41）。"
+            "修法：浏览器挂同一出口登录 gemini.google.com，过验证码后重新导出完整 cookie。")
     t = gw.fetch_tokens(ck, GEM_PROXY)
     r = gw.send(prompt, t, ck, GEM_PROXY)
     out = {
@@ -214,6 +252,14 @@ def catalog():
                      "owned_by": "gemini-api", "context_window": 1048576})
     rows.append({"id": "gemini-web", "object": "model", "created": ts,
                  "owned_by": "gemini-web", "context_window": 1000000})
+    # GPT 网页反代
+    for m in GPT_MODELS:
+        rows.append({"id": f"gpt/{m}", "object": "model", "created": ts,
+                     "owned_by": "gpt-web", "context_window": 128000})
+    # 商汤 SenseNova
+    for m in RACCOON_MODELS:
+        rows.append({"id": m, "object": "model", "created": ts,
+                     "owned_by": "raccoon", "context_window": 128000})
     return {"object": "list", "data": rows}
 
 
@@ -272,6 +318,58 @@ class H(http.server.BaseHTTPRequestHandler):
             want = json.loads(body).get("model")
         except Exception:
             pass
+        # ── GPT 网页反代分流 ─────────────────────────────────────────────
+        #
+        # 两个必须在这里做的裁剪（gpt-proxy 侧会 502）：
+        #   * tools 超过 8 个 -> 只留前 8 个。完整 schema 展开会超 5 万字符，
+        #     网页输入框塞不下，脚本崩溃。
+        #   * prompt 超过 4000 字 -> 截断。
+        # 角色扮演那段由 gpt-proxy 自己拼在**最前面**，这里不能动消息顺序，
+        # 否则会破坏"角色设定先于用户问题"这个前提（动了就 100% 被拒）。
+        if isinstance(want, str) and want.startswith("gpt/"):
+            try:
+                req = json.loads(body)
+                req["model"] = want.split("/", 1)[1]
+                tools_in = req.get("tools")
+                if isinstance(tools_in, list) and len(tools_in) > GPT_MAX_TOOLS:
+                    dropped = len(tools_in) - GPT_MAX_TOOLS
+                    req["tools"] = tools_in[:GPT_MAX_TOOLS]
+                    log(f"  gpt: tools {len(tools_in)} -> {GPT_MAX_TOOLS} (dropped {dropped})")
+                # 粗算文本长度：所有 message 的 content
+                total = 0
+                for m in req.get("messages") or []:
+                    c = m.get("content")
+                    total += len(c if isinstance(c, str) else json.dumps(c, ensure_ascii=False))
+                if total > GPT_MAX_CHARS:
+                    # 从最早的非 system 消息开始丢，保住 system 和最后一条
+                    msgs = req.get("messages") or []
+                    if len(msgs) > 2:
+                        keep_head = [m for m in msgs if m.get("role") in ("system", "developer")]
+                        rest = [m for m in msgs if m.get("role") not in ("system", "developer")]
+                        while len(rest) > 1 and total > GPT_MAX_CHARS:
+                            removed = rest.pop(0)
+                            c = removed.get("content") or ""
+                            total -= len(c if isinstance(c, str) else json.dumps(c, ensure_ascii=False))
+                        req["messages"] = keep_head + rest
+                        log(f"  gpt: prompt trimmed to {total} chars")
+                new_body = json.dumps(req).encode()
+                rq = urllib.request.Request(GPT_BASE + path, data=new_body, method="POST")
+                rq.add_header("Content-Type", "application/json")
+                resp = urllib.request.urlopen(rq, timeout=600)
+                data = resp.read()
+                log(f"[{time.strftime('%H:%M:%S')}] POST {path} gpt -> {want}")
+                return self._send(resp.status, data,
+                                  resp.headers.get("Content-Type", "application/json"))
+            except urllib.error.HTTPError as e:
+                msg = e.read()[:300].decode("utf-8", "replace")
+                log(f"  gpt {want} HTTP {e.code}: {msg[:120]}")
+                return self._send(e.code, json.dumps({"error": {
+                    "message": f"gpt-proxy: {msg}", "type": "server_error"}}).encode())
+            except Exception as e:
+                log(f"  gpt {want} failed: {e!r}")
+                return self._send(502, json.dumps({"error": {
+                    "message": f"gpt upstream failed: {e}", "type": "server_error"}}).encode())
+
         # ── Gemini 分流 ──────────────────────────────────────────────────
         # 前缀决定走哪条上游，不走下面的 failover 链：
         #   gemini-api/<model>  官方 REST
