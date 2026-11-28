@@ -6,15 +6,37 @@
 
 ## 0. 一句话现状
 
-**agy-android APK 已能出包并通过全链路验证**（r22，2026-11-28）：
+**r22 在真机上仍然「agy 已退出（1）」+ 网页全黑；根因已定位并修在 debc2b8，
+等 CI 出 r23 在真机复验。**（2026-11-28 夜）
+
+真实链路（用 APK 里的 TarExtractor + APK 里的 libproot.so 复刻出来的）：
 
 ```
-usrmerge 修好 -> /bin/bash 存在 -> PRoot 起得来 -> language_server 可执行
-实测：BOOT_OK / uid=0 / Debian 12.15 / language_server --stamp 有输出
+TarExtractor 不读 tar header 的 mode
+  -> 全树按 Java 默认落成 600（5520 个文件）
+  -> usr/lib/.../ld-linux-aarch64.so.1 = 600
+  -> proot: execve("/usr/bin/bash"): Permission denied
+  -> AgyService 看到退出码 1 -> 通知「agy 已退出（1）」
 ```
+
+修好后同样是 Termux 侧复刻（同一份 assets + 同一份 libproot.so）：
+`BOOT_OK / uid=0 / Debian 12.15 / language_server 监听 18112`。
+
+**§5.8 的"已验证"是不可靠的**——那是在 Termux 里用 GNU tar 手解的，
+绕过了 APK 自己的解包器。教训写在 §5.11 开头。
 
 界面就是 agy 桌面版那一份 Web UI（`/main.js` 13MB，从 `language_server` 内嵌 assets 发出），
 走 **HTTP 18092** 避开自签证书；Android 外壳按官网设计 token 重画（Antigravity 名字 + 官方图标 + spinner）。
+
+两个仍然待办的现实约束：
+
+```
+系统 WebView 只有 83.0.4103.106，main.js 需要 >= 98
+  -> 就算 LS 起来了，bundle 也解析失败，#root 空 -> 全黑
+  -> 修法不靠代码：开发者选项 -> WebView 实现 -> Chrome(138) 或 Huawei WebView(114)
+LS 是一次性 bootstrapToken 门禁（AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP=1）
+  -> 重载即 401 -> 全黑；已改成关闭门禁 + 首页内联 token
+```
 
 Gemini **网页端反代**仍可用（用户 cookie，不烧 API 配额）。
 网络链路：免费公共节点在当前出口存活率极低（18276 筛到 1），已固定一条可用 vmess 兜底。
@@ -710,6 +732,175 @@ proot 启动 -> BOOT_OK / uid=0 / Debian 12.15
 language_server --stamp -> Built at CL: 1031268331
 ```
 
+## 5.11 真机 r22 仍然起不来 / 网页全黑（2026-11-28 夜，这轮推翻 §5.8 的"已验证"）
+
+§5.8 的"最终验证"是在 **Termux 里手解 tar** 上做的，不是走 APK 的
+`RuntimeInstaller + TarExtractor`。所以那四条修好了、Termux 里 BOOT_OK 了，
+真机上依然是 `agy 已退出（1）`、网页全黑。这轮把真机路径复刻了一遍。
+
+复刻方法（重要，以后查这类问题直接照抄）：把 release APK 里的
+`assets/rootfs.img` 和 `lib/arm64-v8a/*.so` 抽出来，用**项目自己的
+TarExtractor.java**（去掉 package 行，配一个 4 行 Main）解包，再用**APK 里
+那份 libproot.so** 跑，就等价于真机。
+
+### 第 5 层（新发现，真正的第二个杀手）：TarExtractor 不认 tar mode
+
+```
+tar header 的 mode 在 offset 100、长度 8（八进制字符串），原实现完全没读。
+```
+
+后果不是"权限宽松"，而是**全部按 Java 默认落成 600**：
+
+```
+usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1   600   <- 致命
+usr/lib/aarch64-linux-gnu/libc.so.6               600
+usr/bin/bash                                      600
+全树 600 的文件: 5520 个
+```
+
+`proot` 的 execve 需要 `ld-linux-aarch64.so.1` **可执行**，600 就挂：
+
+```
+proot error: execve("/usr/bin/bash"): Permission denied
+proot info: possible causes:
+  * the program is an ELF but its interpreter (eg. ld-linux.so) was not found;
+```
+
+注意 `RuntimeInstaller.chmodTree()` 救不了：它只给目录和 `bin/sbin` 下的文件补 x 位，
+**`usr/lib/*.so` 一个都不在它的白名单里**。
+
+定位实验（决定性，一秒分辨）：
+
+```bash
+# 全树 600 -> proot 报 Permission denied
+# 只把 usr/lib 下改 755 -> BOOT_OK
+# 只把 ld-linux 一个文件改回 755 -> BOOT_OK 恢复
+```
+
+修法：TarExtractor 读 `oct(header, 100, 8)`，文件写完立刻 chmod；
+目录先给 755 保证能写子项，真正的 mode 收集到 `dirModes`，在 `finish()`
+里**倒序**应用（先深后浅，否则父目录先变只读）。
+
+chmod 走 `android.system.Os.chmod` 的反射（保持本类零依赖，能在桌面 JVM 上单测），
+反射失败再退到 `File.setExecutable` 之类。
+
+改完实测：
+
+```
+- usr/bin/bash                        777  (期望 755/777 均可，能 exec 就行)
+- usr/lib/.../ld-linux-aarch64.so.1   777
+- usr/bin/python3.11                  777
+- 600 文件数                          0
+- proot -> BOOT_OK / uid=0 / Debian 12.15
+```
+
+### 第 6 层：targetSdk 35 默认禁明文 HTTP
+
+`package com.ai.agy-Jl8WPFk8XOo3vjMMGjRurw==/base.apk` 里
+`usesCleartextTraffic` 这个属性**完全不存在**（用 zipfile 读 manifest 二进制池确认的），
+即默认 false。WebView 加载 `http://127.0.0.1:18092` 会被 NetworkSecurityPolicy 拦，
+页面全黑；连 `MainActivity.ping()` 的探活也会一起失败，看起来像"服务没启动"。
+
+manifest 补一行：
+
+```xml
+<application android:usesCleartextTraffic="true" ... >
+```
+
+LS 的 HTTPS 端口（18091）是自签证书，WebView 的 onReceivedSslError 是硬拦、没有
+"继续前往"，所以只能走 HTTP，这条不能省。
+
+### 第 7 层：`AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP=1` 让重载必死（全黑的第二个原因）
+
+打开这个门禁后，`GET /` 里的 `window.__APP_CONFIG__.csrfToken` **恒为 ""**：
+
+```
+门禁开: csrfToken":""
+门禁关: csrfToken":"19371365-45e3-4fb1-a20d-e159e14b1b72"
+```
+
+前端于是只能靠 URL 里的 `#t=<bootstrapToken>` 调 `POST /auth` 换 sessionToken。
+而 **bootstrapToken 是一次性的**：
+
+```
+POST /auth  {bootstrapToken: <同一个>}
+  第一次 -> 200 {"sessionToken":"<csrf>"}
+  第二次 -> 401 Unauthorized
+```
+
+前端拿到 401 就 `catch{}` 静默吞掉，之后 `N9()` 抛
+`Missing LS CSRF token cookie`，#root 永远空 —— 就是你看到的全黑。
+
+WebView 只要重载一次就中招（配置变化 / 进程被回收后恢复 / 手动刷新都算）。
+
+修法：**不设这个环境变量**，`GET /` 直接内联真 token，首屏零握手，
+重载随便刷（实测连取 5 次、隔几分钟再取 5 次，token 完全一致）。
+
+```
+mint -> 200 {"bootstrapToken":"..."}        # 认证：必须带 x-codeium-csrf-token + Origin
+```
+`/auth/mint` 缺 Origin 也返回 200（不校验），但缺 csrf 头是 401。
+
+### 第 8 层：`#root` 空 = 全黑，而内核版本不够就是这个结果
+
+`main.js` 理论下限（逐项实测统计）：
+
+| 语法/API | 最低 Chrome |
+|---|---|
+| Array.prototype.at | 92 |
+| Object.hasOwn | 93 |
+| reportError | 93 |
+| class static block | 94 |
+| structuredClone | **98** |
+
+本机三个 WebView：
+
+```
+/system/product/app/WebViewGoogle/WebViewGoogle.apk  83.0.4103.106   <- 系统默认，太旧
+com.android.chrome                                   138.0.7204.179
+com.huawei.webview                                   114.0.5.302
+```
+
+83 < 98 → bundle 解析阶段就 SyntaxError → #root 空 → 全黑，console 里只有一行红字。
+
+修法（不需要改代码，改系统设置）：开发者选项 → WebView 实现 → 选 Chrome 或
+Huawei WebView。（本机 Termux 侧查不到当前 provider，`settings get global webview_provider`
+和 `dumpsys webviewupdate` 都要 INTERACT_ACROSS_USERS / DUMP 权限。）
+
+APK 侧对应加了自诊断：8 秒后 `evaluateJavascript` 探 `#root.childElementCount`，
+空就把 UA、内核主版本、最近 5 条 console.error 摊在错误层上，并直接点明
+"内核 < 98"。
+
+### 第 9 层：python3 缺 libexpat.so.1（不会让 APK 崩，但会让网关模式静默失效）
+
+```
+python3.11 的 DT_NEEDED: libexpat.so.1
+rootfs 里只有:           libexpatw.so.1  (w 变体，不能顶替)
+-> python3: error while loading shared libraries: libexpat.so.1
+```
+
+`ofm_gateway_proxy.py` 就是 python 写的，所以 `GW_OK` 恒 0，永远退回官方账号模式。
+build-rootfs.sh 的 `want` 列表补 `libexpat1 libffi8 zlib1g libssl3`，并在自检里加
+关键 so 的存在性检查。
+
+### 这轮加的诊断（下次不用再猜）
+
+- `AgyService` 200 行环形缓冲 `TAIL`，进程退出时把最后 3 行塞进通知，
+  错误页取最后 8 行。以前只有一句 `agy 已退出（1）`。
+- `MainActivity` 收藏 console.error（最多 20 条），空白页时显示。
+- `RuntimeInstaller` 标记改 `.rootfs-ok-v3`：手机上那份坏 rootfs（全 600）
+  不清掉，重装 APK 也不会重解。
+
+### 一句话结论
+
+```
+真机全黑的完整链条：
+  TarExtractor 不写 mode -> ld-linux 600 -> proot execve Permission denied
+  -> LS 从没起来 -> 端口不通 -> 页面打不开
+  就算 LS 起来了：WebView 83 内核太旧 -> main.js 语法失败 -> #root 空 -> 全黑
+  就算内核够新：门禁开着的一次性 token 在重载时 401 -> 同样全黑
+```
+
 ---
 
 ## 5.9 CI 与下载（这轮的全部坑）
@@ -956,9 +1147,13 @@ timeline.fromTo(chars, {opacity: 0}, {
 - [x] APK 出包（r22，GitHub Release 自动发布）
 - [x] 品牌与图标改成官方 Antigravity
 - [x] 启动层按官网设计 token 重画
-- [x] usrmerge 修好，`/bin/bash` 存在，PRoot 起得来
-- [x] 全链路验证：BOOT_OK / uid=0 / Debian 12.15 / LS --stamp 有输出
-- [ ] **真机装上 r22 跑一遍**（已下载到 `/sdcard/Download/agy-r22.apk`）
+- [x] usrmerge 修好，`/bin/bash` 存在，PRoot 起得来（Termux 手解 tar 验证，**不代表 APK 路径**）
+- [x] **用 APK 自己的解包器 + 自己的 libproot.so 复刻真机路径**（§5.11）：定位到 tar mode 不落地
+- [x] TarExtractor 按 tar mode 落权限 -> proot BOOT_OK / uid=0 / Debian 12.15 / LS 监听成功
+- [x] 文档/FIX 提交 debc2b8（TarExtractor + 明文 HTTP + 关掉 bootstrap 门禁 + 诊断）
+- [ ] **CI 出 r23，真机复验**（r22 = 坏包，别再用）
+- [ ] **把 WebView 实现切到 Chrome 138 / Huawei 114**（系统默认 83 < main.js 需要 98）
+- [ ] 真机验证 rootfs 全 600 的老目录被清掉（标记已改 `.rootfs-ok-v3`，会强制重解）
 - [ ] Clash API 切 selector 报 not found（`IR_RELAY` 已入配置但不生效）
 - [ ] 免费节点存活率太低（18276->1）：需要更优质的订阅源或付费机场
 - [ ] `parse.py` 加 Clash YAML 解析（`vxiaov`/`anaer`/`chengaopan` 三个源是 YAML，现在跳过）
