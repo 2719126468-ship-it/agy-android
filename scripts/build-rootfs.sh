@@ -217,27 +217,48 @@ echo "==> 4.5/5 补 usrmerge 链接（关键）"
 #   usr/bin/ 有 344 个，包括 bash
 # 结果：PRoot 里 exec /bin/bash 直接 ENOENT，AgyService 看到退出码 1。
 # 这里手工把它们合并掉：把 bin/ 里独有的文件搬进 usr/bin，再整个替换成软链接。
+# 递归合并两棵树。
+#
+# 为什么必须递归：/lib 下面不是一个平铺目录，而是 /lib/aarch64-linux-gnu/。
+# 之前这里只做 maxdepth=1 的浅搬，看到 usr/lib/aarch64-linux-gnu 已存在就
+# 把整个 lib/aarch64-linux-gnu **直接丢弃**——于是只在 /lib 里存在的库全没了。
+# 实测受害者：libexpat1 的 libexpat.so.1 只装在 ./lib/aarch64-linux-gnu/，
+# 浅搬之后消失，python3.11 一跑就
+#   "error while loading shared libraries: libexpat.so.1"，
+# 连带 ofm_gateway_proxy.py 起不来，网关模式静默失效。
+merge_tree() {
+  local src=$1   # 旧位置绝对路径
+  local dst=$2   # 新位置绝对路径
+  local item base
+  [ -d "$src" ] || return 0
+  mkdir -p "$dst"
+  for item in "$src"/* "$src"/.[!.]*; do
+    [ -e "$item" ] || [ -L "$item" ] || continue
+    base=$(basename "$item")
+    if [ -d "$item" ] && [ ! -L "$item" ] && [ -d "$dst/$base" ] && [ ! -L "$dst/$base" ]; then
+      # 两边都是真目录 -> 继续往下合
+      merge_tree "$item" "$dst/$base"
+    elif [ -e "$dst/$base" ] || [ -L "$dst/$base" ]; then
+      # usr 侧已有同名 -> usr 优先，丢掉旧的那份
+      rm -rf "$item"
+    else
+      mv "$item" "$dst/$base"
+    fi
+  done
+}
+
 merge_dir() {
   local d=$1
   local target="usr/$d"
-  [ -d "$ROOTFS/$d" ] || return 0
+  [ -e "$ROOTFS/$d" ] || return 0
   # 已经是软链接就不用管（某些镜像已经合并过）
   if [ -L "$ROOTFS/$d" ]; then
     echo "  $d 已是软链接，跳过"
     return 0
   fi
+  [ -d "$ROOTFS/$d" ] || return 0
   mkdir -p "$ROOTFS/$target"
-  # 把 $d 下独有的文件搬到 usr/$d（同名已在 usr 里的跳过，usr 优先）
-  if [ -d "$ROOTFS/$d" ]; then
-    ( cd "$ROOTFS/$d" && find . -mindepth 1 -maxdepth 1 ) | while read -r item; do
-      item=${item#./}
-      if [ -e "$ROOTFS/$target/$item" ] || [ -L "$ROOTFS/$target/$item" ]; then
-        : # usr 里已有，丢弃旧目录里这份
-      else
-        mv "$ROOTFS/$d/$item" "$ROOTFS/$target/$item"
-      fi
-    done
-  fi
+  merge_tree "$ROOTFS/$d" "$ROOTFS/$target"
   rm -rf "$ROOTFS/$d"
   ln -s "$target" "$ROOTFS/$d"
   echo "  $d -> $target"
