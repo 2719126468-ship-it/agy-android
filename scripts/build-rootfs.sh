@@ -203,18 +203,17 @@ done
 
 # 关键 so 必须能解析（缺一个，PRoot 里对应程序就是 "error while loading
 # shared libraries"，而这条错误不会让 APK 崩，只会静默降级，很难发现）。
-echo "--- 关键 so ---"
-missing_so=0
+# 注意：这一步跑在 usrmerge 合并**之前**，此时 libexpat.so.1 还在
+# /lib/aarch64-linux-gnu/（尚未合并进 usr/），所以这里的 MISS 是正常的。
+# 真正的硬门禁在合并之后那份检查里。
+echo "--- 关键 so（合并前，仅供参考）---"
 for so in libc.so.6 ld-linux-aarch64.so.1 libexpat.so.1 libz.so.1 libssl.so.3; do
-  if [ -e "$ROOTFS/usr/lib/aarch64-linux-gnu/$so" ]; then
+  if [ -e "$ROOTFS/usr/lib/aarch64-linux-gnu/$so" ] || [ -e "$ROOTFS/lib/aarch64-linux-gnu/$so" ]; then
     echo "  ok   $so"
   else
     echo "  MISS $so"
-    missing_so=1
   fi
 done
-# 这里必须硬失败。r23 就是打印了 MISS 却继续出包，带上了一个 python 起不来的 rootfs。
-[ "$missing_so" = 0 ] || { echo "FATAL: 关键共享库缺失，打出来的 rootfs 会有程序静默跑不起来"; exit 1; }
 du -sh "$ROOTFS"
 
 echo "==> 4.5/5 补 usrmerge 链接（关键）"
@@ -280,6 +279,21 @@ done
 for f in /bin/bash /bin/sh /usr/bin/env; do
   if [ -e "$ROOTFS$f" ]; then echo "  ok   $f"; else echo "  FAIL $f（usrmerge 未生效）"; exit 1; fi
 done
+
+# 合并之后再查一次关键 so。
+# 上面那次检查跑在合并之前，而 libexpat.so.1 原本装在 /lib/aarch64-linux-gnu/，
+# 所以那时必然 MISS——真正要看的是合并之后它在不在 usr/lib/aarch64-linux-gnu/。
+echo "--- 关键 so（合并后）---"
+missing_so=0
+for so in libc.so.6 ld-linux-aarch64.so.1 libexpat.so.1 libz.so.1 libssl.so.3; do
+  if [ -e "$ROOTFS/usr/lib/aarch64-linux-gnu/$so" ]; then
+    echo "  ok   $so"
+  else
+    echo "  MISS $so"
+    missing_so=1
+  fi
+done
+[ "$missing_so" = 0 ] || { echo "FATAL: 合并后仍缺关键共享库"; exit 1; }
 
 echo "==> 5/5 打包"
 cd "$OUT"
