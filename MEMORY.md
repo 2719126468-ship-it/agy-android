@@ -935,6 +935,37 @@ env -i LD_LIBRARY_PATH=lib/arm64-v8a PROOT_LOADER=lib/arm64-v8a/libproot-loader.
 - `RuntimeInstaller` 标记改 `.rootfs-ok-v3`：手机上那份坏 rootfs（全 600）
   不清掉，重装 APK 也不会重解。
 
+### r25 验证结果（2026-11-28 21:18，真机等价链路）
+
+用 r25 APK 里的 `assets/rootfs.img` + `lib/arm64-v8a/libproot.so` +
+项目自己的 `TarExtractor` 复刻：
+
+```
+TarExtractor 解包 253MB / 50s
+  usr/bin/bash                        777
+  usr/lib/.../ld-linux-aarch64.so.1   777
+  usr/lib/.../libexpat.so.1           777
+  usr/bin/python3.11                  777
+  600 文件数                          0
+
+python3 -c "print(1+1)"   -> 2
+python3 -V                -> Python 3.11.2          <- libexpat 修好了
+
+language_server 按 AgyService 的全套参数起（--kill-on-exit --link2symlink
+--sysvipc -0 --change-id=0:0 --rootfs=. --cwd=/root + 三个 bind）
+  healthz        -> {"status":"ok"}
+  首页 csrfToken -> ef7752b2-... （连取 3 次完全一致，不再是一次性）
+  /main.js       -> 200 13177377
+  /jetbox.css    -> 200 95543
+  /prism_bundle.js -> 200 144298
+  discovery      -> hub_18202.json
+```
+
+即：**r25 的 APK 路径在 Termux 上已完整跑通**。真机上还差的两件都跟代码无关：
+
+1. 系统 WebView 83 < main.js 需要的 98 -> 要在开发者选项切到 Chrome 138 / Huawei 114
+2. 老 rootfs 残留（全 600 那份）-> 标记改 `.rootfs-ok-v3`，装 r25 会自动重解
+
 ### 一句话结论
 
 ```
