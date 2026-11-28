@@ -47,6 +47,16 @@ public class MainActivity extends Activity {
     private WebView web;
     private SplashView splash;
 
+    /**
+     * 页面里报过的 JS 错误（最多 20 条）。
+     *
+     * WebView 里抛异常不会让 App 崩，表现就是 #root 空白一片——
+     * 所谓"全黑"。把 console.error / onConsoleMessage 收起来，
+     * 空白页时直接显示在错误层里，否则只能靠猜。
+     */
+    private final java.util.ArrayDeque<String> jsErrors =
+            new java.util.ArrayDeque<String>();
+
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle saved) {
@@ -90,7 +100,15 @@ public class MainActivity extends Activity {
         web.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onConsoleMessage(ConsoleMessage m) {
-                Log.d(TAG, "console: " + m.message() + " @" + m.lineNumber());
+                String line = m.message() + " @" + m.lineNumber();
+                Log.d(TAG, "console: " + line);
+                // ERROR 级别才收：warning 里噪音太多（CSP/字体/预连接）
+                if (m.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    synchronized (jsErrors) {
+                        jsErrors.addLast(line.length() > 300 ? line.substring(0, 300) : line);
+                        while (jsErrors.size() > 20) jsErrors.removeFirst();
+                    }
+                }
                 return true;
             }
         });
@@ -127,6 +145,7 @@ public class MainActivity extends Activity {
                 RuntimeInstaller.ensureRootfs(this, splash::setStatus);
 
                 splash.setStatus("正在启动");
+                AgyService.clearTail();
                 Intent svc = new Intent(this, AgyService.class);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     startForegroundService(svc);
@@ -142,17 +161,25 @@ public class MainActivity extends Activity {
                     Thread.sleep(1000);
                 }
                 if (!up) {
+                    // 带出运行时尾巴：真正的死因（proot execve / 缺库 / 脚本语法）
+                    // 都在里面，比一句"端口没起来"有用得多。
+                    String t = AgyService.tail(8);
                     splash.showError(
                             "本地服务没有在 " + AgyService.LS_HTTP_PORT + " 端口起来。",
-                            "常见原因：手机限制了后台子进程。\n"
-                                    + "开发者选项里打开「停止限制子进程」后重试。",
+                            (t.isEmpty()
+                                    ? "运行时没有任何输出——进程可能被系统直接杀掉了。\n"
+                                    + "开发者选项里打开「停止限制子进程」后重试。"
+                                    : "运行时最后输出：\n" + t),
                             this::restart);
                     return;
                 }
 
-                String token = mintBootstrapToken(base);
-                String url = base + "/" + (token != null ? "#t=" + token : "");
-                Log.i(TAG, "loading " + base + "/" + (token != null ? "#t=***" : ""));
+                // 直接开首页，不带 #t=。
+                // 服务端已关掉 AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP，
+                // 首页 HTML 里 window.__APP_CONFIG__.csrfToken 就是真 token，
+                // 首屏不需要握手，重载也不会因为一次性 token 用掉而白屏。
+                String url = base + "/";
+                Log.i(TAG, "loading " + url);
                 runOnUiThread(() -> {
                     web.loadUrl(url);
                     // WebView 首帧出来再淡出 splash，避免白闪
@@ -162,9 +189,15 @@ public class MainActivity extends Activity {
                             .withEndAction(() -> splash.setVisibility(FrameLayout.GONE))
                             .start();
                 });
+
+                // 空白兜底：8 秒后如果 #root 里还是空的，把 JS 错误摊出来。
+                // 全黑不是"加载中"，是前端在 Fatal 之后什么都没渲染。
+                checkBlankLater();
             } catch (Exception e) {
                 Log.e(TAG, "boot failed", e);
                 String msg = e.getMessage();
+                String t = AgyService.tail(6);
+                if (!t.isEmpty()) msg = msg + "\n\n运行时输出：\n" + t;
                 String hint = null;
                 if (msg != null && msg.contains("assets 里没有")) {
                     hint = "这个 APK 打包时漏了运行环境，需要重新下载。";
@@ -175,6 +208,86 @@ public class MainActivity extends Activity {
                 splash.showError(msg == null ? e.toString() : msg, fh, this::restart);
             }
         }, "agy-boot").start();
+    }
+
+    /**
+     * 探一次 #root 的渲染结果。
+     *
+     * 为什么用 evaluateJavascript 而不是靠 onPageFinished：
+     *   页面加载"成功"和"渲染出东西"是两件事。SPA 在 bundle 解析失败、
+     *   首屏 API 401、WebView 太旧不认语法时，onPageFinished 照样回调，
+     *   但 #root 是空的——用户看到的就是全黑。
+     */
+    private void checkBlankLater() {
+        root.postDelayed(() -> {
+            if (web == null) return;
+            web.evaluateJavascript(
+                    "(function(){var r=document.getElementById('root');"
+                            + "return JSON.stringify({ok:!!r&&r.childElementCount>0,"
+                            + "html:r?r.innerHTML.length:0,"
+                            + "ua:navigator.userAgent,"
+                            + "uad:navigator.userAgentData?1:0});})()",
+                    value -> {
+                        if (value == null || !value.contains("\"ok\":true")) {
+                            showBlankDiagnostics(value);
+                        }
+                    });
+        }, 8000);
+    }
+
+    /**
+     * 从 WebView 的默认 UA 里抠 Chrome 主版本号。
+     * 抠不到返回 0（某些魔改内核不带 Chrome/ 段）。
+     */
+    private static int chromeMajor(String ua) {
+        if (ua == null) return 0;
+        Matcher m = Pattern.compile("Chrome/(\\d+)").matcher(ua);
+        return m.find() ? Integer.parseInt(m.group(1)) : 0;
+    }
+
+    /**
+     * main.js 用到的语法/API 下限（实测逐项列举）：
+     *   class static block      94
+     *   Object.hasOwn           93
+     *   Array.prototype.at      92
+     *   structuredClone         98
+     *   reportError             93
+     * 取最大 → 98。低于这个数，bundle 在解析阶段就 SyntaxError，
+     * #root 永远是空的，表现就是全黑，而且 console 里只有一行红字。
+     */
+    private static final int MIN_CHROME = 98;
+
+    /** #root 空的时候，把能拿到的线索全摊在错误层上。 */
+    private void showBlankDiagnostics(String probe) {
+        StringBuilder b = new StringBuilder();
+        b.append("页面加载了，但没有渲染出任何内容（#root 为空）。\n\n");
+        b.append("探针：").append(probe).append("\n");
+        String ua = android.webkit.WebSettings.getDefaultUserAgent(this);
+        int major = chromeMajor(ua);
+        b.append("WebView UA：").append(ua).append("\n");
+        b.append("内核主版本：").append(major == 0 ? "未知" : String.valueOf(major))
+                .append("（main.js 需要 ≥ ").append(MIN_CHROME).append("）\n\n");
+        if (major > 0 && major < MIN_CHROME) {
+            b.append("根因基本确定：内核太旧，bundle 解析即失败。\n")
+                    .append("修法：开发者选项 → WebView 实现 → 选 Chrome / Huawei WebView")
+                    .append("（本机已装 Chrome 138、Huawei WebView 114，系统自带那个是 83）。\n\n");
+        }
+        synchronized (jsErrors) {
+            if (!jsErrors.isEmpty()) {
+                b.append("console.error：\n");
+                int n = 0;
+                for (String e : jsErrors) {
+                    if (n++ >= 5) break;
+                    b.append("  · ").append(e).append('\n');
+                }
+            } else {
+                b.append("没有 console.error——通常意味着 bundle 还没执行到，"
+                        + "或 WebView 内核太旧直接语法失败。\n");
+            }
+        }
+        splash.setVisibility(FrameLayout.VISIBLE);
+        splash.setAlpha(1f);
+        splash.showError("Web UI 没有渲染", b.toString(), this::restart);
     }
 
     /** 重试：杀掉服务、重跑 boot。 */

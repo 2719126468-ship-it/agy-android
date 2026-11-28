@@ -11,7 +11,15 @@
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
         tools:ignore="ScopedStorage" xmlns:tools="http://schemas.android.com/tools" />
 
+    <!--
+        必须显式允许明文 HTTP。
+        targetSdk >= 28 时 usesCleartextTraffic 默认是 false，WebView 加载
+        http://127.0.0.1:18092 会被 NetworkSecurityPolicy 直接拦掉——页面白/黑，
+        而 HttpURLConnection 的探活也会跟着失败，看起来像"服务没起来"。
+        LS 的 HTTPS 端口是自签证书，WebView 硬拦，只能走 HTTP，所以这条不能省。
+    -->
     <application
+        android:usesCleartextTraffic="true"
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"

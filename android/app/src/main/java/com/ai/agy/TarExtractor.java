@@ -43,6 +43,12 @@ public final class TarExtractor {
     private long curSize;
     /** 到 512 对齐还要跳过多少字节。 */
     private long padSkip;
+    /** 当前正在写的文件（chmod 要用）。 */
+    private File curFile;
+    /** 当前条目的权限位（tar header 里的 mode）。 */
+    private int curMode = 0644;
+    /** 目录要等全部内容写完再 chmod，否则 555 的目录写不进子项。 */
+    private final java.util.ArrayList<Object[]> dirModes = new java.util.ArrayList<>();
     /** GNU 长文件名缓冲。 */
     private ByteArrayOutputStream longBuf;
     /** 下一个 header 要用的长文件名。 */
@@ -64,6 +70,8 @@ public final class TarExtractor {
                     if (remain == 0) {
                         cur.close();
                         cur = null;
+                        chmod(curFile, curMode);
+                        curFile = null;
                         long r = curSize % BLOCK;
                         padSkip = (r == 0) ? 0 : (BLOCK - r);
                         state = S_PAD;
@@ -117,6 +125,12 @@ public final class TarExtractor {
         String prefix = str(header, 345, 155);
         if (!prefix.isEmpty()) name = prefix + "/" + name;
         long size = oct(header, 124, 12);
+        // tar header 的 mode 在 offset 100、长度 8（八进制）。
+        // 不认这个字段的话所有文件都按 Java 默认 600 落地：
+        // usr/lib/.../ld-linux-aarch64.so.1 变 600，proot execve 直接
+        // "Permission denied"，表现就是 AgyService 里那句 "agy 已退出（1）"。
+        curMode = (int) (oct(header, 100, 8) & 07777);
+        if (curMode == 0) curMode = 0644;
         char type = (char) (header[156] & 0xff);
         if (type == 0) type = 48;
 
@@ -141,6 +155,9 @@ public final class TarExtractor {
 
         if (type == 53) {           // 5: 目录
             target.mkdirs();
+            // 先给 755 保证能写子项，真正的 mode 留到 finish() 倒序应用
+            chmod(target, 0755);
+            dirModes.add(new Object[]{target, Integer.valueOf(curMode | 0700)});
             beginSkip(0);
             return;
         }
@@ -188,15 +205,56 @@ public final class TarExtractor {
             File parent = target.getParentFile();
             if (parent != null) parent.mkdirs();
             cur = new FileOutputStream(target);
+            curFile = target;
+            // 至少留 owner rw：解包过程中还要靠它清理/覆盖
+            curMode |= 0600;
             remain = size;
             curSize = size;
             state = (size == 0) ? S_PAD : S_DATA;
-            if (size == 0) padSkip = 0;
+            if (size == 0) {
+                padSkip = 0;
+                try { cur.close(); } catch (IOException ignored) {}
+                cur = null;
+                chmod(curFile, curMode);
+                curFile = null;
+            }
             return;
         }
         beginSkip(size);
     }
 
+
+    /** android.system.Os.chmod 的反射句柄（保持本类零依赖，方便在桌面 JVM 上单测）。 */
+    private static java.lang.reflect.Method osChmod;
+
+    static {
+        try {
+            Class<?> os = Class.forName("android.system.Os");
+            osChmod = os.getMethod("chmod", String.class, int.class);
+        } catch (Throwable ignored) {
+            osChmod = null;
+        }
+    }
+
+    /** 按 tar 里的 mode 落权限。 */
+    private static void chmod(File f, int mode) {
+        if (f == null) return;
+        if (osChmod != null) {
+            try {
+                osChmod.invoke(null, f.getAbsolutePath(), Integer.valueOf(mode));
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        // 桌面 JVM / 反射失败：用 File API 尽量对齐
+        boolean r = (mode & 0400) != 0, w = (mode & 0200) != 0, x = (mode & 0111) != 0;
+        //noinspection ResultOfMethodCallIgnored
+        f.setReadable(r, false);
+        //noinspection ResultOfMethodCallIgnored
+        f.setWritable(w, false);
+        //noinspection ResultOfMethodCallIgnored
+        f.setExecutable(x, false);
+    }
 
     /** 不走链接判断的存在检查（exists() 会因为断链返回 false）。 */
     private static boolean isSymlink(File f) {
@@ -283,5 +341,11 @@ public final class TarExtractor {
             cur.close();
             cur = null;
         }
+        // 倒序应用目录权限：先深的后浅的，避免父目录先变只读。
+        for (int i = dirModes.size() - 1; i >= 0; i--) {
+            Object[] e = dirModes.get(i);
+            chmod((File) e[0], ((Integer) e[1]).intValue());
+        }
+        dirModes.clear();
     }
 }

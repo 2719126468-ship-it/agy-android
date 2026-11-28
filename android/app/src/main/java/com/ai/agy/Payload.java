@@ -129,7 +129,17 @@ public final class Payload {
         b.append("CSRF=$(cat /proc/sys/kernel/random/uuid 2>/dev/null \\" + NL);
         b.append("  || echo 00000000-0000-0000-0000-000000000000)" + NL);
         b.append("export ANTIGRAVITY_SERVER_CSRF_TOKEN=$CSRF" + NL);
-        b.append("export AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP=1" + NL + NL);
+        // 不要打开 AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP。
+        //
+        // 打开它之后 HTTP 首页里的 window.__APP_CONFIG__.csrfToken 恒为 ""，
+        // 前端只能靠 URL 里的 #t=<bootstrapToken> 调 POST /auth 换 sessionToken。
+        // 而 bootstrapToken 是一次性的：兑换成功第二次就是 401。
+        // WebView 只要发生一次重载（配置变化、进程被回收后恢复、手动刷新），
+        // 同一个 #t= 会被再兑换一次 -> 401 -> 前端拿不到 CSRF -> #root 空 -> 全黑。
+        //
+        // 关掉之后 GET / 直接把真 token 内联进 HTML，首屏不需要任何握手，
+        // 重载也照样能起来（实测：门禁用 ""，禁用给真 uuid）。
+        b.append("# 保持关闭：见上，一次性 bootstrap token 在重载时会失效" + NL + NL);
 
         b.append("exec /usr/local/bin/language_server \\" + NL);
         b.append("  --standalone \\" + NL);

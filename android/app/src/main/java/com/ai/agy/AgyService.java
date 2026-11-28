@@ -53,6 +53,39 @@ public class AgyService extends Service {
     private Process proc;
     private final List<Process> children = new ArrayList<>();
 
+    /**
+     * 运行时输出环形缓冲（最近 200 行）。
+     *
+     * 为什么要有：进程退出时只弹一句 "agy 已退出（1）" 完全没法定位——
+     * 真正的死因（proot: execve Permission denied / 缺库 / start.sh 语法错）
+     * 全在这一段输出里。现在退出码非 0 就把尾巴塞进错误页。
+     */
+    private static final java.util.ArrayDeque<String> TAIL =
+            new java.util.ArrayDeque<String>() {
+                @Override
+                public void addLast(String s) {
+                    super.addLast(s == null ? "" : s);
+                    while (size() > 200) removeFirst();
+                }
+            };
+
+    /** 给 MainActivity 用：把运行时最后几行取出来。 */
+    public static String tail(int lines) {
+        StringBuilder b = new StringBuilder();
+        String[] all = TAIL.toArray(new String[0]);
+        int from = Math.max(0, all.length - lines);
+        for (int i = from; i < all.length; i++) {
+            if (b.length() > 0) b.append('\n');
+            b.append(all[i]);
+        }
+        return b.toString();
+    }
+
+    /** 清空尾巴，重试时不会看到上一次的旧输出。 */
+    public static void clearTail() {
+        TAIL.clear();
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -134,7 +167,10 @@ public class AgyService extends Service {
 
                 int code = proc.waitFor();
                 Log.w(TAG, "runtime exited: " + code);
-                updateNotification("agy 已退出（" + code + "）");
+                String t = tail(3);
+                // 通知里带最后一行的原因，展开就能看到，不用接电脑抓 logcat
+                updateNotification("agy 已退出（" + code + "）"
+                        + (t.isEmpty() ? "" : " · " + t.replace('\n', '|')));
             } catch (Exception e) {
                 Log.e(TAG, "runtime failed", e);
                 updateNotification("启动失败：" + e.getMessage());
@@ -193,6 +229,7 @@ public class AgyService extends Service {
                     new InputStreamReader(p.getInputStream()))) {
                 String line;
                 while ((line = r.readLine()) != null) {
+                    TAIL.addLast(line);
                     Log.i(TAG, "[rt] " + line);
                 }
             } catch (IOException ignored) {

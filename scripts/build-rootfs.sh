@@ -69,7 +69,13 @@ for line in open(os.path.join(work, "Packages"), encoding="utf-8", errors="repla
 if cur.get("Package"):
     pkgs[cur["Package"]] = cur
 
+# 注意 libexpat1：python3.11 的 DT_NEEDED 是 libexpat.so.1，
+# 而 libexpatw.so.1 是 **w** 变体（wide char），两者不能互相顶替。
+# 之前 want 里没有它，打出来的 rootfs 里 python3 一跑就是
+# "error while loading shared libraries: libexpat.so.1"，
+# 连带 ofm_gateway_proxy.py 起不来。别删这一项。
 want = ["python3", "git", "curl", "ca-certificates", "openssl",
+        "libexpat1", "libffi8", "zlib1g", "libssl3",
         "procps", "less", "unzip", "wget", "jq"]
 if variant == "full":
     want += ["build-essential", "clang", "lld", "cmake", "pkg-config",
@@ -193,6 +199,13 @@ ls "$ROOTFS/bin" 2>/dev/null | head -8
 echo "--- 关键文件 ---"
 for f in /bin/bash /usr/bin/bash /bin/sh /usr/bin/env /usr/bin/python3 /usr/bin/git; do
   if [ -e "$ROOTFS$f" ]; then echo "  ok   $f"; else echo "  MISS $f"; fi
+done
+
+# 关键 so 必须能解析（缺一个，PRoot 里对应程序就是 "error while loading
+# shared libraries"，而这条错误不会让 APK 崩，只会静默降级，很难发现）。
+echo "--- 关键 so ---"
+for so in libc.so.6 ld-linux-aarch64.so.1 libexpat.so.1 libz.so.1 libssl.so.3; do
+  if [ -e "$ROOTFS/usr/lib/aarch64-linux-gnu/$so" ]; then echo "  ok   $so"; else echo "  MISS $so"; fi
 done
 du -sh "$ROOTFS"
 

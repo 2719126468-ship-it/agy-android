@@ -24,7 +24,17 @@ import java.util.zip.GZIPInputStream;
 public final class RuntimeInstaller {
 
     private static final String TAG = "agy";
-    private static final String MARKER = ".rootfs-ok";
+    /**
+     * 解包完成标记。
+     *
+     * 名字里带版本号：老版本解出来的 rootfs 是坏的（TarExtractor 不认
+     * tar mode，所有文件落成 600，proot execve 直接 Permission denied，
+     * 表现就是 "agy 已退出（1）"）。改标记名等于强制重解一次——
+     * 否则手机上那份坏 rootfs 会一直留着，装新 APK 也没用。
+     *
+     * 动 TarExtractor / rootfs 内容时，把这个数字 +1。
+     */
+    private static final String MARKER = ".rootfs-ok-v3";
 
     /**
      * rootfs 在 assets 里的名字。
