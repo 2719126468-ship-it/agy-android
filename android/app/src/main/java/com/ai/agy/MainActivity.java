@@ -3,13 +3,13 @@ package com.ai.agy;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
-import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.ViewGroup;
 import android.webkit.ConsoleMessage;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -17,7 +17,6 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
-import android.widget.TextView;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -28,30 +27,25 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * agy-android 主界面。
+ * Antigravity for Android 主界面。
  *
- * 加载的是 agy 官方 language_server 自带的 Web UI —— 也就是桌面版 Electron
- * 窗口里那同一份前端（assets 内嵌在 222MB 二进制里，index.html 只有 3950 字节，
- * 真正的界面是 /main.js 13MB + /jetbox.css + /compiled_tailwind.css）。
+ * 界面分两层：
+ *   1. WebView 加载 language_server 自带的 Web UI —— 就是桌面版 Electron
+ *      窗口里那一份（/main.js 13MB，流式输出、动效、交互全在里面，不是复刻）。
+ *   2. SplashView 是 Android 外壳自己的启动/错误层，按官网设计 token 画。
  *
  * 为什么走 HTTP 而不是 HTTPS：
- *   language_server 同时开两个端口，HTTPS 用自签证书。WebView 对自签证书
- *   直接 onReceivedSslError 硬拦，没有可点的“继续前往”，表现就是“证书不安全”。
- *   而 HTTP 端口发的是同一份 UI，功能完全一致，所以直接用 HTTP。
- *
- * 鉴权：LS 要求 x-codeium-csrf-token。流程（从前端 main.js 逆出来的）：
- *   1. POST /auth/mint  header: x-codeium-csrf-token: <csrf>  body: {}
- *      -> {"bootstrapToken":"..."}
- *   2. 打开 http://127.0.0.1:<httpPort>/#t=<bootstrapToken>
- *      前端读 hash，POST /auth 换 sessionToken，写 localStorage，之后所有 RPC 带它
+ *   language_server 的 HTTPS 端口用自签证书，WebView 的
+ *   onReceivedSslError 是硬拦，没有「继续前往」，表现就是「证书不安全」。
+ *   HTTP 端口发的是同一份 UI，功能完全一致，直接用它。
  */
 public class MainActivity extends Activity {
     private static final String TAG = "agy";
     private static final int REQ_STORAGE = 1001;
 
-    private WebView web;
     private FrameLayout root;
-    private TextView status;
+    private WebView web;
+    private SplashView splash;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -59,12 +53,11 @@ public class MainActivity extends Activity {
         super.onCreate(saved);
 
         root = new FrameLayout(this);
-        root.setBackgroundColor(Color.parseColor("#121317"));
 
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);          // 前端用 localStorage 存 sessionToken
+        s.setDomStorageEnabled(true);      // 前端用 localStorage 存 sessionToken
         s.setDatabaseEnabled(true);
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
@@ -73,20 +66,20 @@ public class MainActivity extends Activity {
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(false);
         s.setTextZoom(100);
+        s.setSupportZoom(false);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             s.setForceDark(WebSettings.FORCE_DARK_OFF);
         }
-        web.setBackgroundColor(Color.parseColor("#121317"));
+        web.setBackgroundColor(SplashView.BG);
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
                 Uri u = r.getUrl();
                 String host = u.getHost();
-                // 本地服务（含 LS 自己的 /auth 回调）留在 WebView 里
                 if ("127.0.0.1".equals(host) || "localhost".equals(host)) {
                     return false;
                 }
-                // Google 登录等外链交给系统浏览器，登录完手动回 App
+                // Google 登录等外链交给系统浏览器
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, u));
                 } catch (Exception ignored) {
@@ -102,21 +95,17 @@ public class MainActivity extends Activity {
             }
         });
 
-        status = new TextView(this);
-        status.setText("正在准备运行环境…");
-        status.setTextColor(Color.parseColor("#9aa0ac"));
-        status.setTextSize(13);
-        status.setPadding(48, 48, 48, 48);
+        splash = new SplashView(this);
 
         root.addView(web, new FrameLayout.LayoutParams(-1, -1));
-        root.addView(status, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(splash, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
 
         ensureStoragePermission();
         boot();
     }
 
-    /** MANAGE_EXTERNAL_STORAGE 要用户手动在系统设置里给，走一次跳转。 */
+    /** MANAGE_EXTERNAL_STORAGE 要用户手动给，走一次跳转。 */
     private void ensureStoragePermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (!Environment.isExternalStorageManager()) {
@@ -134,12 +123,10 @@ public class MainActivity extends Activity {
     private void boot() {
         new Thread(() -> {
             try {
-                // 1) 首次启动解 rootfs
-                RuntimeInstaller.ensureRootfs(this,
-                        msg -> runOnUiThread(() -> status.setText(msg)));
+                splash.setStatus("正在准备运行环境");
+                RuntimeInstaller.ensureRootfs(this, splash::setStatus);
 
-                // 2) 起本地服务（PRoot + language_server）
-                runOnUiThread(() -> status.setText("正在启动 agy 服务…"));
+                splash.setStatus("正在启动");
                 Intent svc = new Intent(this, AgyService.class);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     startForegroundService(svc);
@@ -147,35 +134,57 @@ public class MainActivity extends Activity {
                     startService(svc);
                 }
 
-                // 3) 等 LS 的 HTTP 端口（固定 18092）
                 String base = "http://127.0.0.1:" + AgyService.LS_HTTP_PORT;
                 boolean up = false;
                 for (int i = 0; i < 180; i++) {
                     if (ping(base + "/")) { up = true; break; }
+                    if (i % 4 == 0) splash.setStatus("正在启动 " + (i + 1) + "s");
                     Thread.sleep(1000);
-                    final int sec = i + 1;
-                    runOnUiThread(() -> status.setText("等待 agy 启动… " + sec + "s"));
                 }
                 if (!up) {
-                    runOnUiThread(() -> status.setText(
-                            "agy 启动超时。查看日志：\n" + AgyService.LS_LOG));
+                    splash.showError(
+                            "本地服务没有在 " + AgyService.LS_HTTP_PORT + " 端口起来。",
+                            "常见原因：手机限制了后台子进程。\n"
+                                    + "开发者选项里打开「停止限制子进程」后重试。",
+                            this::restart);
                     return;
                 }
 
-                // 4) 用 CSRF 换 bootstrapToken，带 #t= 打开
                 String token = mintBootstrapToken(base);
                 String url = base + "/" + (token != null ? "#t=" + token : "");
-                Log.i(TAG, "loading " + (token != null ? base + "/#t=***" : base + "/"));
-                final String finalUrl = url;
+                Log.i(TAG, "loading " + base + "/" + (token != null ? "#t=***" : ""));
                 runOnUiThread(() -> {
-                    status.setVisibility(TextView.GONE);
-                    web.loadUrl(finalUrl);
+                    web.loadUrl(url);
+                    // WebView 首帧出来再淡出 splash，避免白闪
+                    web.setAlpha(0f);
+                    web.animate().alpha(1f).setDuration(180).start();
+                    splash.animate().alpha(0f).setDuration(180)
+                            .withEndAction(() -> splash.setVisibility(FrameLayout.GONE))
+                            .start();
                 });
             } catch (Exception e) {
                 Log.e(TAG, "boot failed", e);
-                runOnUiThread(() -> status.setText("启动失败：" + e.getMessage()));
+                String msg = e.getMessage();
+                String hint = null;
+                if (msg != null && msg.contains("assets 里没有")) {
+                    hint = "这个 APK 打包时漏了运行环境，需要重新下载。";
+                } else if (msg != null && (msg.contains("ENOSPC") || msg.contains("space"))) {
+                    hint = "存储空间不足，清出约 1.5GB 后重试。";
+                }
+                final String fh = hint;
+                splash.showError(msg == null ? e.toString() : msg, fh, this::restart);
             }
         }, "agy-boot").start();
+    }
+
+    /** 重试：杀掉服务、重跑 boot。 */
+    private void restart() {
+        splash.setStatus("正在重试");
+        try {
+            stopService(new Intent(this, AgyService.class));
+        } catch (Exception ignored) {
+        }
+        root.postDelayed(this::boot, 600);
     }
 
     /** GET 一下看端口通没通。LS 对 / 返回 200 + HTML。 */
@@ -196,12 +205,12 @@ public class MainActivity extends Activity {
 
     /**
      * POST /auth/mint 换一次性 bootstrapToken。
-     * csrf 从 LS 写的发现文件里读（hub_&lt;httpPort&gt;.json）。
+     * 注意必须带 Origin，否则 LS 回 403 Forbidden Origin。
      */
     private String mintBootstrapToken(String base) {
         String csrf = AgyService.readCsrfToken(this);
         if (csrf == null) {
-            Log.w(TAG, "no csrf from discovery file, UI will fall back to cookie auth");
+            Log.w(TAG, "no csrf from discovery file");
             return null;
         }
         HttpURLConnection c = null;
@@ -213,6 +222,7 @@ public class MainActivity extends Activity {
             c.setReadTimeout(8000);
             c.setRequestProperty("Content-Type", "application/json");
             c.setRequestProperty("x-codeium-csrf-token", csrf);
+            c.setRequestProperty("Origin", base);
             try (OutputStream o = c.getOutputStream()) {
                 o.write("{}".getBytes("UTF-8"));
             }

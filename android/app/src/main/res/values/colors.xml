@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- agy 官网 --palette-grey-1200，配 #121317 图标底 -->
+    <color name="agy_icon_bg">#121317</color>
+</resources>

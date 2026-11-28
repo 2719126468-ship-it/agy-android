@@ -30,7 +30,13 @@ wait_port() { # host port timeout
   return 1
 }
 
+prune_discovery() {
+  # LS 退出时不一定删干净发现文件，留着会让 cmd_url 去连死端口。
+  python3 /data/data/com.termux/files/home/agy-android/scripts/prune-discovery.py "$DF"
+}
+
 cmd_up() {
+  prune_discovery
   pkill -f ofm_gateway_proxy.py 2>/dev/null; sleep 0.5
   OFM_KEY="$(ofm_key)" OFM_LISTEN=$GW nohup python3 "$PROXY" >>"$LOG" 2>&1 &
   sleep 2
@@ -77,7 +83,12 @@ req = urllib.request.Request(
     headers={"Content-Type": "application/json",
              "x-codeium-csrf-token": csrf,
              "Origin": f"http://127.0.0.1:{http_port}"})
-tok = json.load(urllib.request.urlopen(req, timeout=10))["bootstrapToken"]
+try:
+    tok = json.load(urllib.request.urlopen(req, timeout=10))["bootstrapToken"]
+except Exception as e:
+    print("!! LS 没在 %s 上回话（%s）" % (http_port, e))
+    print("   先起：bash ~/agy-android/scripts/agy-ofm.sh up")
+    raise SystemExit(1)
 
 print()
 print("  浏览器 / WebView 打开这个（HTTP，不会有证书告警）：")
