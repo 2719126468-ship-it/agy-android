@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # build-rootfs.sh —— 在 x86_64 CI 上产出 aarch64 Debian rootfs.tar.gz
 #
-# 关键：用 debootstrap --foreign
-#   debootstrap 分两段：
-#     第一段：下载所有 .deb 并 unpack 到目录 —— 纯文件操作，x86_64 上完全能做
-#     第二段：chroot 进去跑每个包的 postinst —— 要 qemu binfmt，容器化 CI 里常失败
+# 为什么不用普通 debootstrap：
+#   它第二段要 chroot 进 arm64 rootfs 跑每个包的 postinst，靠 qemu binfmt。
+#   容器化 Runner 里注册常失败，报错只有 "exit code 1"，日志看不出原因。
 #
-#   之前一直挂就是因为跑完整 debootstrap，卡在第二段 "Configuring libX..."，
-#   日志里只有一个 exit 1，看不出原因。
+# 为什么 --foreign 还不够：
+#   --foreign 到 "Extract" 阶段就停，只解 base 包，--include 列的包不装。
+#   所以：先用 --foreign 拿到能用的 bash/dpkg，再自己补依赖。
 #
-#   --foreign 只做第一段。我们不需要 apt 可用、不需要服务能启动，
-#   只需要 /bin/bash、/usr/bin/python3 这些文件存在并被 PRoot 拉起来 ——
-#   第一段解包完就有了。后续缺什么用 dpkg-deb -x 补（同样不执行 guest 代码）。
+# 补依赖的办法（全程不执行任何 aarch64 二进制）：
+#   在 x86_64 宿主上 dpkg --add-architecture arm64 + apt-get download，
+#   apt 负责递归解析依赖，下完逐个 dpkg-deb -x 解到 rootfs。
+#   postinst 不跑，但 PRoot 场景不需要——我们只要文件在、能 exec。
 #
 # 用法：build-rootfs.sh <输出目录> [minimal|full]
 set -euo pipefail
@@ -22,55 +23,55 @@ WORK=$(mktemp -d)
 ROOTFS="$OUT/rootfs"
 MIRROR=${DEBIAN_MIRROR:-https://deb.debian.org/debian}
 
-echo "==> 1/6 debootstrap --foreign（只解包，不 chroot）"
+echo "==> 1/6 debootstrap --foreign（只解 base，不 chroot）"
 rm -rf "$ROOTFS"
 mkdir -p "$ROOTFS"
-
-# agent 要用的：bash/python3/git/curl/rg/jq；full 再加编译链
-INC=ca-certificates,curl,git,python3,openssl,procps,less,unzip,wget,jq,ripgrep
-if [ "$VARIANT" = "full" ]; then
-  INC="$INC,build-essential,clang,lld,cmake,pkg-config,libssl-dev,rustc,cargo,golang,nodejs,npm"
-fi
-
 sudo debootstrap --foreign --arch=arm64 --variant=minbase \
-  --include="$INC" \
   bookworm "$ROOTFS" "$MIRROR"
 
-echo "==> 2/6 校验第一段结果"
-ok=1
-for f in /bin/bash /bin/sh /usr/bin/env /usr/bin/python3; do
-  if [ -e "$ROOTFS$f" ]; then echo "  ok   $f"; else echo "  MISS $f"; ok=0; fi
+echo "==> 2/6 校验 base 解包"
+for f in /bin/bash /bin/sh /usr/bin/dpkg; do
+  [ -e "$ROOTFS$f" ] || { echo "  MISS $f（debootstrap 没解全）"; exit 1; }
+  echo "  ok   $f"
 done
-if [ "$ok" = "0" ]; then
-  echo "first stage did not unpack enough; aborting"
-  exit 1
+
+echo "==> 3/6 在宿主上解析并下载 arm64 依赖"
+sudo dpkg --add-architecture arm64
+sudo apt-get update -qq
+
+# agent 真正会用到的；full 再加编译链
+WANT="python3 git curl ca-certificates openssl procps less unzip wget jq"
+if [ "$VARIANT" = "full" ]; then
+  WANT="$WANT build-essential clang lld cmake pkg-config libssl-dev rustc cargo nodejs npm"
 fi
 
-echo "==> 3/6 补齐（dpkg-deb -x，不执行 guest 代码）"
-# --foreign 后 dpkg 数据库处于 unpacked 状态，个别包可能没落全，这里兜底
-curl -fsSL --retry 3 "$MIRROR/dists/bookworm/main/binary-arm64/Packages.xz" -o "$WORK/Packages.xz" || \
-  curl -fsSL --retry 3 "$MIRROR/dists/bookworm/main/binary-arm64/Packages.gz" -o "$WORK/Packages.gz"
-if [ -f "$WORK/Packages.xz" ]; then xz -dc "$WORK/Packages.xz" > "$WORK/Packages"; else gunzip -c "$WORK/Packages.gz" > "$WORK/Packages"; fi
-
-pkg_file() {
-  awk -v p="$1" 'BEGIN{f=0} $0=="Package: " p {f=1} f && /^Filename:/ {print $2; exit}' "$WORK/Packages"
-}
-mkdir -p "$WORK/debs"
-for name in python3-minimal python3.11-minimal libpython3.11-stdlib; do
-  f=$(pkg_file "$name" || true)
-  [ -n "${f:-}" ] || { echo "  skip $name"; continue; }
-  base=$(basename "$f")
-  [ -e "$ROOTFS/usr/lib/python3.11/os.py" ] && [ "$name" = "libpython3.11-stdlib" ] && { echo "  already have $name"; continue; }
-  [ -x "$ROOTFS/usr/bin/python3" ] && [ "$name" = "python3-minimal" ] && { echo "  already have $name"; continue; }
-  echo "  get  $name"
-  curl -fsSL "$MIRROR/$f" -o "$WORK/debs/$base" || { echo "  warn: $name download failed"; continue; }
-  dpkg-deb -x "$WORK/debs/$base" "$ROOTFS"
+# apt-cache depends --recurse 拿全依赖闭包；:arm64 强制 arm64 架构
+PKGS=""
+for p in $WANT; do
+  PKGS="$PKGS $(apt-cache depends --recurse --no-recommends --no-suggests \
+          --no-conflicts --no-breaks --no-replaces --no-enhances \
+          "${p}:arm64" 2>/dev/null | grep -E "^[a-zA-Z0-9]" | sed "s/$/:arm64/" | sort -u | tr "\n" " ")"
 done
+PKGS=$(printf "%s\n" $PKGS | sort -u | tr "\n" " ")
+echo "  依赖包数量: $(printf "%s\n" $PKGS | wc -l)"
 
-echo "==> 4/6 系统文件（第一段不跑 postinst，这些要手写）"
-# 没有 second stage，base-passwd 的 postinst 没跑过，用户组可能不完整
-if [ ! -s "$ROOTFS/etc/passwd" ]; then
-  cat > "$ROOTFS/etc/passwd" <<'PW'
+mkdir -p "$WORK/debs"
+cd "$WORK/debs"
+# apt-get download 会在当前目录放 .deb；单包失败不致命
+apt-get download $PKGS 2>&1 | grep -vE "^Get:|^Fetched|^Selecting" | head -20 || true
+echo "  下载到 $(ls -1 *.deb 2>/dev/null | wc -l) 个 deb"
+
+echo "==> 4/6 dpkg-deb -x 逐个解包（不执行 postinst）"
+n=0
+for d in *.deb; do
+  [ -e "$d" ] || continue
+  dpkg-deb -x "$d" "$ROOTFS" && n=$((n+1)) || echo "  warn: $d extract failed"
+done
+echo "  解包 $n 个"
+
+echo "==> 5/6 系统文件 + 精简"
+# postinst 没跑，这些得手写
+[ -s "$ROOTFS/etc/passwd" ] || cat > "$ROOTFS/etc/passwd" <<'PW'
 root:x:0:0:root:/root:/bin/bash
 daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
 bin:x:2:2:bin:/bin:/usr/sbin/nologin
@@ -78,21 +79,16 @@ sys:x:3:3:sys:/dev:/usr/sbin/nologin
 sync:x:4:65534:sync:/bin:/bin/sync
 nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
 PW
-fi
 [ -s "$ROOTFS/etc/group" ] || printf "root:x:0:\ndaemon:x:1:\nbin:x:2:\nsys:x:3:\nadm:x:4:\ntty:x:5:\ndisk:x:6:\nnogroup:x:65534:\n" > "$ROOTFS/etc/group"
-[ -s "$ROOTFS/etc/hostname" ] || echo "agy" > "$ROOTFS/etc/hostname"
-
-# DNS / hosts：PRoot 不接管网络，直接用宿主的写法
+echo "agy" > "$ROOTFS/etc/hostname"
 printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > "$ROOTFS/etc/resolv.conf"
 printf "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost\n" > "$ROOTFS/etc/hosts"
 rm -f "$ROOTFS/etc/mtab"
 
-# ld.so.cache：正常由 libc6 postinst 生成，这里没有就跳过（ld.so 会走默认路径）
-if [ ! -f "$ROOTFS/etc/ld.so.cache" ]; then
-  echo "  note: no ld.so.cache, ld.so will use default search paths"
-fi
+# ld.so.cache 由 libc6 postinst 生成，这里没跑过；补一个空的也行，
+# ld.so 找不到 cache 会走默认搜索路径（/lib/aarch64-linux-gnu 等）
+sudo mkdir -p "$ROOTFS/etc"
 
-echo "==> 5/6 精简"
 rm -rf "$ROOTFS"/var/cache/apt/* \
        "$ROOTFS"/var/lib/apt/lists/* \
        "$ROOTFS"/usr/share/doc/* \
@@ -100,17 +96,14 @@ rm -rf "$ROOTFS"/var/cache/apt/* \
        "$ROOTFS"/usr/share/info/* \
        "$ROOTFS"/usr/share/lintian \
        "$ROOTFS"/tmp/* \
-       "$ROOTFS"/var/log/* \
-       "$ROOTFS"/usr/share/perl/*/pod \
-       "$ROOTFS"/debootstrap 2>/dev/null || true
-# debootstrap 的 second-stage 脚本对标"还是需要的"，但 200KB 无所谓，留着
+       "$ROOTFS"/var/log/* 2>/dev/null || true
 mkdir -p "$ROOTFS/root/agy-ofm" "$ROOTFS/root/.config/antigravity"
 
 echo "--- 最终自检 ---"
-for f in /bin/bash /usr/bin/python3 /usr/bin/env; do
+for f in /bin/bash /usr/bin/env /usr/bin/python3; do
   [ -e "$ROOTFS$f" ] && echo "  ok   $f" || { echo "  FAIL $f"; exit 1; }
 done
-[ -x "$ROOTFS/usr/bin/git" ] && echo "  ok   git" || echo "  warn: no git"
+[ -e "$ROOTFS/usr/bin/git" ] && echo "  ok   git" || echo "  warn: no git"
 du -sh "$ROOTFS"
 
 echo "==> 6/6 打包"
