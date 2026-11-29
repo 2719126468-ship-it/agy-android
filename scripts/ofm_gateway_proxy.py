@@ -314,26 +314,71 @@ def log(*a):
         pass
 
 
+# ── 家族别名（修 maxMessageTokens must be positive, got 0）──────────────
+#
+# LS 在 checkpoint（上下文摘要）阶段要选一个摘要模型，然后取它的
+# model info 算 max_message_tokens。这个解析链是：
+#   resolveCheckpointModel -> model_config.ResolveCatalog
+#   -> findKnownModelInfo / withFamilyDefaults -> summaryModelInfo
+# 后两个函数是**按模型家族名**（gemini / claude / gpt …）去查内置默认表的。
+#
+# 我们下发的 id 全是 "trae/deepseek-v4.1-flash"、"gemini-web" 这种，
+# 家族名一个都匹配不上 -> summaryModelInfo 返回零值 ->
+#   pre-invocation hook: context summarization: sync trigger serialize:
+#   maxMessageTokens must be positive, got 0
+# 请求在到达上游之前就死了，用户看到的是「agent executor error」整段崩。
+#
+# 修法：目录里额外挂几个 LS 认识的家族名（别名），摘要模型解析时能落上去；
+# 真正的推理请求在 do_POST 里把别名映射回可用通道，用户完全无感。
+ALIASES = {
+    # 别名（LS 认得的家族名）          真实通道
+    "gemini-2.5-flash":               "trae/glm-5.3-flash",
+    "gemini-3-flash":                 "trae/deepseek-v4.1-flash",
+    "claude-sonnet-4-20250514":       "trae/Doubao-Seed-Code",
+    "gpt-4.1-mini":                   "trae/glm-5.3-flash",
+}
+
+
+def _row(mid, owner, ctx, out_tokens):
+    """
+    一条模型记录。
+
+    为什么把 context_window / context_length / max_input_tokens /
+    max_output_tokens 全写上：LS 的模型目录解析器接受多种别名，而
+    checkpoint（上下文摘要）步骤要用 model info 里的 maxTokens 去算
+    maxMessageTokens。只写 context_window 时，某些代码路径拿不到值，
+    就退化成 0，然后在 pre-invocation hook 里炸：
+        context summarization: sync trigger serialize:
+        maxMessageTokens must be positive, got 0
+    多个别名都填上，任何一条读法都能拿到非零值。
+    """
+    return {
+        "id": mid, "object": "model", "created": 0, "owned_by": owner,
+        "context_window": ctx, "context_length": ctx,
+        "max_input_tokens": ctx, "max_output_tokens": out_tokens,
+        "max_tokens": out_tokens,
+        "top_provider": {"context_length": ctx, "max_completion_tokens": out_tokens},
+    }
+
+
 def catalog():
     ts = int(time.time())
-    rows = [{
-        "id": m, "object": "model", "created": ts,
-        "owned_by": "our-free-model", "context_window": CTX,
-    } for m in LANES]
+    rows = [_row(m, "our-free-model", CTX, 65535) for m in LANES]
     # Gemini 两条独立上游，用前缀区分
     for m in GEM_API_MODELS:
-        rows.append({"id": f"gemini-api/{m}", "object": "model", "created": ts,
-                     "owned_by": "gemini-api", "context_window": 1048576})
-    rows.append({"id": "gemini-web", "object": "model", "created": ts,
-                 "owned_by": "gemini-web", "context_window": 1000000})
+        rows.append(_row(f"gemini-api/{m}", "gemini-api", 1048576, 65535))
+    rows.append(_row("gemini-web", "gemini-web", 1000000, 65535))
     # GPT 网页反代
     for m in GPT_MODELS:
-        rows.append({"id": f"gpt/{m}", "object": "model", "created": ts,
-                     "owned_by": "gpt-web", "context_window": 128000})
+        rows.append(_row(f"gpt/{m}", "gpt-web", 128000, 16384))
     # 商汤 SenseNova
     for m in RACCOON_MODELS:
-        rows.append({"id": m, "object": "model", "created": ts,
-                     "owned_by": "raccoon", "context_window": 128000})
+        rows.append(_row(m, "raccoon", 128000, 16384))
+    # 家族别名：只给 checkpoint 解析用，不显示在 UI 的模型清单里
+    # （UI 的清单从 GetCascadeModelConfigData 来，这里只影响 LS 内部的
+    #  模型 info 查找，正是 maxMessageTokens 的计算来源）
+    for alias, target in ALIASES.items():
+        rows.append(_row(alias, "checkpoint-alias", CTX, 65535))
     return {"object": "list", "data": rows}
 
 
@@ -392,6 +437,18 @@ class H(http.server.BaseHTTPRequestHandler):
             want = json.loads(body).get("model")
         except Exception:
             pass
+        # 别名回映射：LS 内部（摘要 / title 生成）会挑到别名，
+        # 上游不认识，这里换成真实通道。
+        if isinstance(want, str) and want in ALIASES:
+            real = ALIASES[want]
+            try:
+                _b = json.loads(body)
+                _b["model"] = real
+                body = json.dumps(_b).encode()
+                log(f"  alias {want} -> {real}")
+            except Exception:
+                pass
+            want = real
         # ── 规则层级提升（必须在所有分流之前）───────────────────────────
         # gpt / gemini / 直连三条路都吃这里的 body，所以放在最前。
         # LS 把 rules 当 context（等效 user 消息）塞进来，模型会当成
