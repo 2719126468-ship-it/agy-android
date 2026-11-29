@@ -66,6 +66,12 @@ public final class RuntimeInstaller {
         File dir = rootfsDir(ctx);
         File marker = new File(dir, MARKER);
         if (marker.exists()) {
+            // 已解过 rootfs。但插件/技能是新东西，老用户升级 APK 时要补装。
+            File skillsDir = new File(dir, "root/.gemini/antigravity/skills");
+            if (!skillsDir.isDirectory() || (skillsDir.list() == null || skillsDir.list().length == 0)) {
+                p.on("正在安装技能与插件…");
+                installExtras(ctx, dir, p);
+            }
             p.on("运行环境已就绪");
             return false;
         }
@@ -110,9 +116,61 @@ public final class RuntimeInstaller {
         try (OutputStream o = new FileOutputStream(marker)) {
             o.write("ok".getBytes());
         }
+
+        // 插件与技能：单独打 tar.gz，解到 rootfs 的对应目录。
+        // 不放进 rootfs.img 是因为它们更新频繁（社区插件每周都在动），
+        // 塞进去会导致 rootfs 缓存失效、每次都要重解 250MB。
+        installExtras(ctx, dir, p);
+
         p.on("运行环境准备完成");
         Log.i(TAG, "rootfs installed at " + dir);
         return true;
+    }
+
+    /**
+     * 解包 assets 里的 skills / plugins 到 rootfs。
+     *
+     * 两者都是普通 tar.gz（不是 rootfs.img 那种"改后缀骗 aapt2"的写法）：
+     * aapt 对 .gz 会自动 gunzip，所以这里也用 .tar.gz 但**内容确实是 gzip 流**，
+     * 而 aapt2 只会把扩展名是 .gz 的改成去后缀…… 实测 assets 里 .tar.gz
+     * 会被原样保留（只有顶层 .gz 才被处理），所以直接用 tar.gz。
+     *
+     * 解包失败不阻断启动：没有插件/技能 agy 照样能用，只是少了增强。
+     */
+    private static void installExtras(Context ctx, File rootfs, Progress p) {
+        String[] extras = {
+                "agy-skills.tar.gz",    // skills/ + rules/（含破甲规则）
+                "agy-plugins.tar.gz",   // plugins/（6 个社区插件）
+        };
+        File target = new File(rootfs, "root/.gemini/antigravity");
+        for (String asset : extras) {
+            if (!hasAsset(ctx, asset)) {
+                Log.w(TAG, "extras missing: " + asset);
+                continue;
+            }
+            long t0 = System.currentTimeMillis();
+            try {
+                p.on("正在安装 " + (asset.contains("skill") ? "技能与规则" : "插件") + "…");
+                int n = 0;
+                try (InputStream raw = ctx.getAssets().open(asset);
+                     InputStream gz = new GZIPInputStream(raw, 1 << 16)) {
+                    TarExtractor ex = new TarExtractor(target);
+                    byte[] buf = new byte[1 << 16];
+                    int r;
+                    while ((r = gz.read(buf)) > 0) {
+                        ex.write(buf, 0, r);
+                        n += r;
+                    }
+                    ex.finish();
+                }
+                Log.i(TAG, "extras " + asset + " -> "
+                        + (n >> 20) + "MB in " + (System.currentTimeMillis() - t0) + "ms");
+            } catch (Exception e) {
+                Log.w(TAG, "extras " + asset + " failed: " + e.getMessage());
+            }
+        }
+        // 解出来的 SKILL.md / plugin.json 要可读
+        chmodTree(target);
     }
 
     /**
