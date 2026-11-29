@@ -10,3 +10,14 @@ android/debug.keystore
 out/
 .ofm-*.log
 dist/
+
+# 逆向/调试临时产物
+.ls_strings.txt
+.mp.json
+.mpp.json
+.probe_bin.py
+.javac/
+.rstub/
+.start.sh
+.dump.err
+.sigchk/

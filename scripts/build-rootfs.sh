@@ -74,12 +74,17 @@ if cur.get("Package"):
 # 之前 want 里没有它，打出来的 rootfs 里 python3 一跑就是
 # "error while loading shared libraries: libexpat.so.1"，
 # 连带 ofm_gateway_proxy.py 起不来。别删这一项。
+# nodejs 必装，即使 minimal 也要：
+#   plugins/*/sidecars/* 全部是 `node xxx.mjs` 起的 MCP / 面板守护进程。
+#   rootfs 里没有 node 时 LS 日志会刷
+#     Sidecar usage-monitor/panel exited with error: exec: "node": executable file not found
+#   然后每 60 秒重试一次，面板永远空白——看起来像"插件没装好"，其实只是缺解释器。
 want = ["python3", "git", "curl", "ca-certificates", "openssl",
         "libexpat1", "libffi8", "zlib1g", "libssl3",
-        "procps", "less", "unzip", "wget", "jq"]
+        "procps", "less", "unzip", "wget", "jq", "nodejs"]
 if variant == "full":
     want += ["build-essential", "clang", "lld", "cmake", "pkg-config",
-             "libssl-dev", "rustc", "cargo", "nodejs", "npm"]
+             "libssl-dev", "rustc", "cargo", "npm"]
 
 def parse_dep(s):
     """从 "a (>= 1), b | c, d:any" 里取候选包名列表的列表"""
@@ -294,6 +299,38 @@ for so in libc.so.6 ld-linux-aarch64.so.1 libexpat.so.1 libz.so.1 libssl.so.3; d
   fi
 done
 [ "$missing_so" = 0 ] || { echo "FATAL: 合并后仍缺关键共享库"; exit 1; }
+
+echo "==> 4.9/5 生成 CA 证书束（关键）"
+# ca-certificates 的 .crt 是通过 postinst 里的 update-ca-certificates 拼成
+# /etc/ssl/certs/ca-certificates.crt 的，并顺带建 hash 符号链接。
+# 而我们全程用 dpkg-deb -x，postinst 一个字都没跑 —— 于是包里
+# /usr/share/ca-certificates/mozilla/ 有 150 个 .crt，但
+# /etc/ssl/certs/ca-certificates.crt 根本不存在。
+#
+# 后果非常隐蔽：python3 / curl / openssl 自己会搜 capath，能连；但
+# language_server 是 Go 写的，Go 的 crypto/x509 只读
+# /etc/ssl/certs/ca-certificates.crt 这一个文件，找不到就退回内置根集，
+# 而内置根集里没有 GTS Root R1（gstatic.com 的签发者），于是：
+#   SearchMarketplace / GetMarketplaceFeatured ->
+#   tls: failed to verify certificate: x509: certificate signed by unknown authority
+# 表现就是插件市场永远空白。
+CA_MOZ="$ROOTFS/usr/share/ca-certificates/mozilla"
+CA_OUT="$ROOTFS/etc/ssl/certs"
+mkdir -p "$CA_OUT"
+if ls "$CA_MOZ"/*.crt >/dev/null 2>&1; then
+  cat "$CA_MOZ"/*.crt > "$CA_OUT/ca-certificates.crt"
+  # hash 链接：openssl 的 capath 查找要用，python/curl 会走这条路
+  for c in "$CA_MOZ"/*.crt; do
+    h=$(openssl x509 -hash -noout -in "$c" 2>/dev/null || true)
+    [ -n "$h" ] && ln -sf "$(basename "$c")" "$CA_OUT/$h.0" 2>/dev/null || true
+  done
+  n=$(grep -c 'BEGIN CERTIFICATE' "$CA_OUT/ca-certificates.crt" || echo 0)
+  echo "  ca-certificates.crt: $n 张"
+  [ "$n" -ge 100 ] || { echo "FATAL: CA 束只有 $n 张，Go 侧 TLS 会全挂"; exit 1; }
+else
+  echo "FATAL: 没有 $CA_MOZ/*.crt（ca-certificates 没装进来）"
+  exit 1
+fi
 
 echo "==> 5/5 打包"
 cd "$OUT"

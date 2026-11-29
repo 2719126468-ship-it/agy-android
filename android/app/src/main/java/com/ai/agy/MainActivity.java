@@ -313,6 +313,23 @@ public class MainActivity extends Activity {
                 });
 
                 checkBlankLater();
+
+                // 每次启动把会话镜像一份到 /sdcard/agy-backup。
+                //
+                // 为什么要自动做：Android 的签名规则是"证书不同只能卸载重装"，
+                // 而卸载会清空 /data/data/com.ai.agy —— rootfs 里的会话一起没。
+                // 用户不可能在卸载前刚好记得备份，所以在每次启动时顺手做掉：
+                // 几十 MB 的增量拷贝，后台线程，失败不影响界面。
+                // 装完新 APK 首次启动时 RuntimeInstaller.restoreFromSdcard 自动补回。
+                new Thread(() -> {
+                    try {
+                        int n = RuntimeInstaller.backupToSdcard(
+                                RuntimeInstaller.rootfsDir(MainActivity.this));
+                        Log.i(TAG, "session mirrored to /sdcard/agy-backup (" + n + " entries)");
+                    } catch (Exception ex) {
+                        Log.w(TAG, "session mirror failed: " + ex.getMessage());
+                    }
+                }, "agy-backup").start();
             } catch (Exception e) {
                 Log.e(TAG, "boot failed", e);
                 String msg = e.getMessage();

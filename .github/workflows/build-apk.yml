@@ -237,6 +237,8 @@ jobs:
           if [ -n "$LS" ]; then
             cp "$LS" android/app/src/main/assets/language_server
             cp scripts/ofm_gateway_proxy.py android/app/src/main/assets/
+            # 插件自举：LS 起来后由它自己从 marketplace 装（见脚本头注释）
+            cp scripts/agy-plugin-bootstrap.py android/app/src/main/assets/
             echo "${{ needs.agy.outputs.version }}" > android/app/src/main/assets/agy.version
             file android/app/src/main/assets/language_server
           else

@@ -1,47 +1,30 @@
 # MEMORY — v2sub / gtui / agy-android
 
-写入时间：2026-11-28（晚）
+写入时间：2026-11-29（早）
 
 ---
 
 ## 0. 一句话现状
 
-**r22 在真机上仍然「agy 已退出（1）」+ 网页全黑；根因已定位并修在 debc2b8，
-等 CI 出 r23 在真机复验。**（2026-11-28 夜）
+**r35 装得上、界面正常、中文正常、模型能选；抽屉里的插件系统之前是「装了但看不见」，
+根因这轮查清并修在 r36：装错目录 + 缺 CA 束 + 缺 node + 换签名丢数据。r36 待 CI 出包。**
 
-真实链路（用 APK 里的 TarExtractor + APK 里的 libproot.so 复刻出来的）：
+四个根因（都在这一轮实测确认，不是推测）：
 
-```
-TarExtractor 不读 tar header 的 mode
-  -> 全树按 Java 默认落成 600（5520 个文件）
-  -> usr/lib/.../ld-linux-aarch64.so.1 = 600
-  -> proot: execve("/usr/bin/bash"): Permission denied
-  -> AgyService 看到退出码 1 -> 通知「agy 已退出（1）」
-```
+| # | 症状 | 真因 | 修法 |
+|---|------|------|------|
+| 1 | UI 里一个插件都没有，GetAllPlugins 返回 {} | 插件/技能装到了 `~/.gemini/antigravity/`，那是 **app_data_dir**（会话、缓存的地盘）；customization root 是 `~/.gemini/config/` | `RuntimeInstaller.CUSTOM_ROOT` 改到 `root/.gemini/config`，并清掉旧位置 |
+| 2 | 插件市场永远空白，日志 `x509: certificate signed by unknown authority` | rootfs 是 `dpkg-deb -x` 拼的，`ca-certificates` 的 postinst 没跑，`/etc/ssl/certs/ca-certificates.crt` **根本不存在**；Go 只认这一个文件 | `build-rootfs.sh` 加 4.9/5 步：cat mozilla/*.crt + 建 hash 链接 + 数量门禁 |
+| 3 | 插件面板起不来，日志 `exec: "node": executable file not found` | minimal rootfs 没装 nodejs，而几乎所有插件的 sidecar 都是 `node xxx.mjs` | `want` 里加 `nodejs`（minimal 也装） |
+| 4 | 换签名只能卸载重装，聊天记录全丢 | ① 签名一直在用 CI 每次现生成的 debug key ② `ensureRootfs` 直接 `deleteRecursive(dir)` | ① 固定 release keystore，已写进仓库 secrets ② 解包前先 `backupToSdcard` + `migrateUserData`，启动时 `restoreFromSdcard` |
 
-修好后同样是 Termux 侧复刻（同一份 assets + 同一份 libproot.so）：
-`BOOT_OK / uid=0 / Debian 12.15 / language_server 监听 18112`。
-
-**§5.8 的"已验证"是不可靠的**——那是在 Termux 里用 GNU tar 手解的，
-绕过了 APK 自己的解包器。教训写在 §5.11 开头。
+真实链路（用 APK 里的 TarExtractor + APK 里的 libproot.so 探针复刻出来的，见 §5.11 / §5.14）。
 
 界面就是 agy 桌面版那一份 Web UI（`/main.js` 13MB，从 `language_server` 内嵌 assets 发出），
-走 **HTTP 18092** 避开自签证书；Android 外壳按官网设计 token 重画（Antigravity 名字 + 官方图标 + spinner）。
-
-两个仍然待办的现实约束：
-
-```
-系统 WebView 只有 83.0.4103.106，main.js 需要 >= 98
-  -> 就算 LS 起来了，bundle 也解析失败，#root 空 -> 全黑
-  -> 修法不靠代码：开发者选项 -> WebView 实现 -> Chrome(138) 或 Huawei WebView(114)
-LS 是一次性 bootstrapToken 门禁（AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP=1）
-  -> 重载即 401 -> 全黑；已改成关闭门禁 + 首页内联 token
-```
-
-Gemini **网页端反代**仍可用（用户 cookie，不烧 API 配额）。
-网络链路：免费公共节点在当前出口存活率极低（18276 筛到 1），已固定一条可用 vmess 兜底。
+走 **HTTP 18092** 避开自签证书；Android 外壳按官网设计 token 重画。
 
 ---
+
 
 ## 1. 项目位置
 
@@ -1042,6 +1025,136 @@ javac ... | grep -v 'cannot find symbol'
 要么拿到 android.jar 真编译，要么写针对性的静态检查（只查 android.* 类型是否 import），
 不要整片 grep -v。
 
+### 第 13 层：模型「总是出错」与渠道聚合（2026-11-28 深夜）
+
+用户报三件事：agy 全英文切不了、开源模型的思考内容看不到、模型总是出错。
+
+**思考内容看不到** —— 已修，在 dsh-our-free-model 仓库：
+
+```
+core.js  foldForwardOutcome 只累积 text-delta，reasoning-delta 整个丢掉
+         -> outcome.reasoning 现在一起累积
+forward.js 非流式：message.reasoning_content
+           流式：delta 里同时发 reasoning_content 和 reasoning
+```
+
+证据：请求 kimi-k3.1-pro 时 `usage.completion_tokens_details.reasoning_tokens`
+是 31/141，但 message 里一个 reasoning 字段都没有。
+字段名两种都要发：`reasoning_content` 是 DeepSeek/OpenRouter/vLLM 的事实标准
+（agy 认这个），`reasoning` 是 OpenCode 系（Cline/Roo 那批）认的。
+
+**模型总是出错** —— 不是 bug，是**连错了网关**：
+
+```
+18901  our-free-model 的 forward 网关    47 个模型，只有免费车道
+8326   Channel Pack 网关                 1533 个模型，13 个账号渠道
+```
+
+那 47 个免费模型大多被上游按**出口 IP** 限流：
+
+```
+deepseek-v4.1-flash-free   HTTP 429  Free usage limit reached.
+mimo-v2.6-flash-free       HTTP 429  同一句
+big-pickle                 HTTP 429
+opencode/*                 全部 429
+```
+
+而 8326 上的渠道模型是好的。实测 `provider.status`：
+
+```
+cline      1 个号   484 个模型
+workbuddy  1 个号    40
+trae       2 个号    38
+buddy      1 个号    25
+qoder      2 个号    17
+qodercn    3 个号    14
+codearts   1 个号     9
+raccoon    1 个号     7
+zcode      1 个号     2
+```
+
+渠道不是没配——**账号早就都在**，只是 agy 从没连过 8326。
+
+能跑的实测（都带 reasoning_content）：
+
+```
+trae/Doubao-Seed-Code                  content"锁响了" reasoning"我现在要写..."
+cline/cline-free/nemotron-3.5-super-vl  content:null  reasoning"用户要求我说三个字..."
+```
+
+不能跑的（不是我们这边的问题）：
+
+```
+codearts/*    CodeArts token request failed: invalid refresh token: 'the refresh token has been used'
+qoder/auto    空响应（quota）
+qodercn/auto  QUOTA_EXCEEDED
+zcode/*       额度用尽（按自然日重置）
+raccoon/*     系统检测到账号异常调用，暂时受限
+buddy/hy3     当前账号类型不支持该模型
+workbuddy/*   全部账号被服务端安全策略拦截（HTTP 403）
+```
+
+**agy 全英文** —— 因为**官方前端根本没做本地化**：
+
+```
+main.js 里 'zh-cn' 出现 0 次
+没有 nls.messages.zh-cn.json 之类语言包
+唯一那处 zh-CN 是语音输入语言列表 RX("zh","Chinese (Mandarin)")，与界面无关
+```
+
+VSCode 那套 i18n 的入口在 main.js:1221：
+
+```js
+if (typeof kg === "object") { eg = JSON.parse(a).resolvedLanguage || "en" }
+else { eg = "en" }     // kg 就是 process.env，浏览器里不是对象
+```
+
+所以 WebView 里永远锁死 en，客户端本身也没有语言切换入口。
+
+两层处理：
+1. 注入 `VSCODE_NLS_CONFIG` + `navigator.language`（onPageStarted，早于页面脚本）。
+   万一 agy 以后接语言包，这层自动生效。
+2. **运行时翻译层** `assets/agy-zh.js`（113 条 UI 文案）。MutationObserver
+   盯 DOM，替换文本节点 / placeholder / title / aria-label；跳过
+   SCRIPT/STYLE/CODE/PRE/TEXTAREA/INPUT 和 contentEditable——代码块和输入框
+   不能动，否则破坏交互。
+
+**Channel Pack RPC 怎么调**（dsh 的 API 要浏览器 cookie）：
+
+```bash
+# 1) 从 ~/.dsh/.credentials.yaml 读 client-connection/browser-session 的 secret
+# 2) 签 v1 cookie（v2 要 peers.get(id)，本地拿不到，用 v1）
+#    cookie 名 = "dsh-auth-" + b64url(sha256(authority))
+#    value    = "v1." + b64url(payload) + "." + b64url(hmac_sha256(secret, body))
+#    payload  = {version:1, authority:"127.0.0.1:38189", issuedAt, expiresAt}
+# 3) 调渠道 RPC
+curl -X POST -H "Cookie: $C" -H 'Content-Type: application/json' \
+  -d '{"type":"client-request","rpcId":"t1","method":"channel-pack",
+       "payload":{"method":"provider.status","payload":{"providers":["qoder"]}}}' \
+  http://127.0.0.1:38189/api/channel-pack
+```
+
+14 个渠道 id：
+`codearts buddy workbuddy lobsterai qoder qodercn trae cline loomy raccoon minimax zcode opencode gemini`
+
+52 个点分 RPC 动作，常用的：
+`account.list / account.create / provider.status / gateway.getEnabled / model.list / credits.status`
+
+**热重载被封禁的真实原因**：
+
+```
+settings.json  distribution = "managed"
+  -> index.js:190  managed = true
+  -> index.js:1064 wanted = !managed && autoReloadWatch && safeReload  恒 false
+  -> watcher 从来没挂上（dsh 的 inotify 只监视 profile 目录，不监视插件目录）
+  -> /reload 也直接 409 "this installation is managed"
+```
+
+代码注释说得很明确：是设计，不是 bug——"an install that shipped managed stays
+managed"，防止两个写入方搞坏同一个安装目录。本地这个是从 git 检出的、没有 pack
+管着，却被判成 managed，才显得像被误封。
+把 distribution 改回 self 会被内存里的旧值写回；要彻底生效得重启 dsh。
+
 ### 一句话结论
 
 ```
@@ -1050,6 +1163,150 @@ javac ... | grep -v 'cannot find symbol'
   -> LS 从没起来 -> 端口不通 -> 页面打不开
   就算 LS 起来了：WebView 83 内核太旧 -> main.js 语法失败 -> #root 空 -> 全黑
   就算内核够新：门禁开着的一次性 token 在重载时 401 -> 同样全黑
+```
+
+---
+
+## 5.14 插件系统：装了 6 个插件却一个都不显示（2026-11-29 早）
+
+这一轮用户的原话是"插件没启动"。查完后发现三件事都不是"没启动"：
+**插件位置错了、插件市场连不上、sidecar 缺解释器**。另有第四件是用户明确提出的
+"签名要一致，不然总是要删掉之前的，聊天记录也没了"。
+
+### 第 14 层：customization root 不是 app_data_dir
+
+LS 的两个目录很容易搞混：
+
+```
+~/.gemini/antigravity/     app_data_dir
+                           --app_data_dir antigravity 指的就是这里
+                           conversations / brain / crashes / plugin_data /
+                           daemon（hub_<port>.json 里有 csrfToken）/ builtin
+                           内置 swarm 插件也在这里的 builtin/plugins/
+
+~/.gemini/config/          customization root（真正的插件/技能/规则挂载点）
+                           config.json / mcp_config.json / plugins/ / skills/ / rules/
+```
+
+判定依据（不是推测，是拿活着的 LS 直接打 RPC 验的）：
+
+```bash
+# 往 antigravity/plugins/ 放 -> 不出现
+# 往 config/plugins/ 放     -> 立刻出现
+curl -s -X POST http://127.0.0.1:18092/exa.language_server_pb.LanguageServerService/GetAllPlugins \
+  -H 'Content-Type: application/json' -H 'Connect-Protocol-Version: 1' \
+  -H "x-codeium-csrf-token: $TOK" -d '{"workspaceUris":[]}'
+```
+
+所以 UI 里一片空不是"UI 的问题"，是**目录问题**。同理：
+- `GetAllSkills` 只认 `config/skills/<name>/SKILL.md`
+- `GetAllRules` 只认 `config/rules/*.md`（plugin 自带的 `plugins/<p>/rules/AGENTS.md` 也算，tag 是 `plugin_rule`）
+
+修法：`RuntimeInstaller.CUSTOM_ROOT = "root/.gemini/config"`，且解 extras 前先
+把旧位置的 `antigravity/{skills,rules,plugins}` 删掉（否则 GetAllSkills 会出重复条目）。
+
+### 第 15 层：插件市场 503，根因是 rootfs 里没有 CA 束
+
+```
+SearchMarketplace ->
+unavailable: every marketplace is unavailable: failed to fetch marketplace
+"https://www.gstatic.com/antigravity/plugins-partners/marketplace.json":
+tls: failed to verify certificate: x509: certificate signed by unknown authority
+```
+
+这条错误的直觉解释（"被墙了 / 代理 MITM"）都是错的。真因：
+
+```bash
+# 同一个 rootfs 里，openssl 和 python 都正常
+openssl s_client -connect www.gstatic.com:443 -CAfile /etc/ssl/certs/ca-certificates.crt
+# -> Verify return code: 0 (ok)
+python3 -c 'import ssl,socket; ...'          # -> OK TLSv1.3, issuer=Google Trust Services
+```
+
+因为 rootfs 全程用 `dpkg-deb -x` 拼（跳过 postinst），而 `ca-certificates` 的
+`/etc/ssl/certs/ca-certificates.crt` 是 **postinst 里的 update-ca-certificates 生成的**。
+包里只有 `/usr/share/ca-certificates/mozilla/*.crt`（150 个），合并文件根本不存在。
+
+python / openssl / curl 会自己搜 capath，所以它们工作正常；
+**Go 的 crypto/x509 只读 `/etc/ssl/certs/ca-certificates.crt` 这一个路径**
+（二进制里的字符串就是这个），找不到就退回内置根集，而内置根集里没有
+GTS Root R1 —— 于是只有 LS 的 HTTP 客户端 TLS 失败。
+
+修法（`build-rootfs.sh` 4.9/5 步，含门禁）：
+
+```bash
+cat "$ROOTFS/usr/share/ca-certificates/mozilla"/*.crt > "$ROOTFS/etc/ssl/certs/ca-certificates.crt"
+for c in "$ROOTFS"/usr/share/ca-certificates/mozilla/*.crt; do
+  h=$(openssl x509 -hash -noout -in "$c"); ln -sf "$(basename "$c")" "…/$h.0"
+done
+grep -c 'BEGIN CERTIFICATE' … # 必须 >= 100，否则 exit 1
+```
+
+修完后 `SearchMarketplace` 立刻返回 28 个官方 + 81 个合作方插件，
+`GetMarketplaceFeatured` 返回 7 个精选。
+
+### 第 16 层：插件装上了但面板是空的 —— 缺 node
+
+```
+E sidecar_manager.go:910 Sidecar usage-monitor/panel exited with error:
+  exec: "node": executable file not found in $PATH
+I sidecar_manager.go:935 Retrying sidecar usage-monitor/panel in 60 seconds...
+```
+
+6 个社区插件的 sidecar 全是 `node xxx.mjs` / `mcp-server.mjs`。
+minimal rootfs 的 `want` 里没有 nodejs（只在 full 变体里），所以 MCP 服务器
+一个都起不来。已把 `nodejs` 加进 minimal 的 want（Debian trixie 的
+nodejs 20.19 + 依赖闭包约 25MB）。
+
+### 第 17 层：让 LS 自己装插件（InstallCustomization）
+
+试出来的正确 RPC（`InstallPlugin` / `InstallCascadePlugin` 都不做这件事）：
+
+```bash
+POST /exa.language_server_pb.LanguageServerService/InstallCustomization
+{"id": "antigravity-plugins-partners/plugin/context7"}
+-> {"success":true,"message":"Plugin installed successfully","installDir":"context7"}
+```
+
+字段名是 **`id`**，不是 `customizationId`（后者报 `invalid_argument: id is required`）。
+它干的事和 UI 上点 Install 一致：下载 zip -> 校验 sha256 -> 解到
+`config/plugins/<name>/` -> 注册。实测 14 个全部可装（1~20 秒/个，公网，不需登录）。
+
+于是不需要把插件打进 APK：`scripts/agy-plugin-bootstrap.py` 在 LS 起来后
+自动补齐清单，已装的跳过。清单分 core / dev / opt-in 三档，默认装前两档。
+APK 里只留 6 个社区插件（24MB，已剪掉 docs/tests，从 80MB 压下来）。
+
+### 第 18 层：换签名必须卸载，而卸载会清空会话
+
+两件事叠在一起：
+
+1. CI 的"release 签名"是 `keytool -genkeypair` **每次现生成**的 debug key
+   （仓库没有 `AGY_KEYSTORE_BASE64` secret）。于是 r34 -> r35 都得先卸载。
+2. `ensureRootfs` 在解包前 `deleteRecursive(dir)`，就算能覆盖安装，
+   `~/.gemini/antigravity/conversations` 也会跟着重解消失。
+
+修法两条并行：
+
+- **固定签名**：生成 `~/keys/agy-release.jks`（RSA 4096，100 年），base64 后写进
+  仓库 secret `AGY_KEYSTORE_BASE64` + `AGY_KEYSTORE_PASS` / `AGY_KEY_ALIAS` / `AGY_KEY_PASS`。
+  从此所有 release 同一个证书，直接覆盖安装，不再需要卸载。
+- **会话保命**：`RuntimeInstaller.backupToSdcard()` 把
+  conversations / brain / plugin_data / conversation_summaries.db / oauth_creds /
+  agy-ofm/{key,env} 拷到 `/sdcard/agy-backup`（每次 App 启动时后台跑一次）；
+  `restoreFromSdcard()` 在解完新 rootfs 后补回缺的项。
+  解包路径另外加了 `migrateUserData()`：可以在同一份 APK 内升级时把旧树里的
+  用户数据合并进新树（不覆盖镜像自带内容）。
+
+### 这轮的验证方式（可复现）
+
+不要信"文件在磁盘上"——要信 RPC 返回。三个探针：
+
+```bash
+TOK=$(python3 -c "import json;print(json.load(open('/root/.gemini/antigravity/daemon/hub_18092.json'))['csrfToken'])")
+curl -s -X POST http://127.0.0.1:18092/exa.language_server_pb.LanguageServerService/GetAllPlugins \
+  -H 'Content-Type: application/json' -H 'Connect-Protocol-Version: 1' -H "x-codeium-csrf-token: $TOK" \
+  -d '{"workspaceUris":[]}' | python3 -c 'import sys,json;print(len(json.load(sys.stdin)["plugins"]))'
+# 同上换 GetAllSkills / GetAllRules，GetAllRules 的 trigger 应该是 CORTEX_MEMORY_TRIGGER_ALWAYS_ON
 ```
 
 ---

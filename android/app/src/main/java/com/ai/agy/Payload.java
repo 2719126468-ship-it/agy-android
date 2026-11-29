@@ -34,6 +34,8 @@ public final class Payload {
     private static final String LS_ASSET = "language_server";
     /** 网关代理脚本。 */
     private static final String GW_ASSET = "ofm_gateway_proxy.py";
+    /** 插件自举脚本（让 language_server 自己从 marketplace 装插件）。 */
+    private static final String BOOTSTRAP_ASSET = "agy-plugin-bootstrap.py";
 
     private Payload() {}
 
@@ -69,6 +71,12 @@ public final class Payload {
         mkdirs(ofm);
         if (has(ctx, GW_ASSET)) {
             write(ctx, GW_ASSET, new File(ofm, GW_ASSET));
+        }
+        if (has(ctx, BOOTSTRAP_ASSET)) {
+            File bs = new File(ofm, BOOTSTRAP_ASSET);
+            write(ctx, BOOTSTRAP_ASSET, bs);
+            //noinspection ResultOfMethodCallIgnored
+            bs.setExecutable(true, false);
         }
         File start = new File(ofm, "start.sh");
         writeText(start, startScript());
@@ -148,7 +156,14 @@ public final class Payload {
         //   PRO        gemini-api/gemini-4-hydrogen  唯一在免费档可用的 4 代
         // 其余 gemini-4-{argon,carbon,neon} 是 limit:0（free tier 无权，要开 billing）。
         b.append("  export AGY_LLM_GATEWAY_TIER_FLASH=${TIER_FLASH:-trae/deepseek-v4.1-flash}" + NL);
-        b.append("  export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${TIER_LITE:-gemini-web}" + NL);
+        // FLASH_LITE 用 trae 轻量档，不用 gemini-web：
+        // gemini-web 走直连 batchexecute，需要 cookie 里带 __Secure-1PSIDTS
+        // （Google 每 ~3 小时轮换一次），而且豁免是按出口 IP 签发的。
+        // cookie 一过期，这个档位每次调用都抛
+        //   "gemini web session needs re-verification"
+        // 用户看到的就是"选这个模型就报错"。档位是可覆盖的：
+        // 想用 gemini-web 时在 /root/agy-ofm/env 里写 TIER_LITE=gemini-web。
+        b.append("  export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${TIER_LITE:-trae/glm-5.3-flash}" + NL);
         b.append("  export AGY_LLM_GATEWAY_TIER_PRO=${TIER_PRO:-gemini-api/gemini-4-hydrogen}" + NL);
         b.append("  echo \"[start] gateway mode (our-free-model)\" " + NL);
         b.append("else" + NL);
@@ -171,6 +186,21 @@ public final class Payload {
         // 重载也照样能起来（实测：门禁用 ""，禁用给真 uuid）。
         b.append("# 保持关闭：见上，一次性 bootstrap token 在重载时会失效" + NL + NL);
 
+        // 插件自举：让 LS 自己从 gstatic 拉 marketplace 清单并安装。
+        //
+        // 为什么要跑这一步，而不是把插件打进 APK：
+        //   * 插件包 24MB，塞 assets 会让每次改插件都重打 APK
+        //   * 插件本来就有官方 zip + sha256，LS 的 InstallCustomization RPC
+        //     做的就是 UI 上点 Install 的那套（下载/校验/解到 config/plugins/）
+        //   * 已经装了会跳过，卸载重装/清数据后自动补回来
+        //
+        // 必须放在 exec 之前后台起：脚本自己会轮询 18092 直到 LS 应答。
+        // 失败不影响 LS 启动（脚本内部全程吞异常）。
+        b.append("if [ -f /root/agy-ofm/agy-plugin-bootstrap.py ]; then" + NL);
+        b.append("  LS_HTTP_PORT=$HTTP_PORT AGY_APP_DATA_DIR=antigravity nohup \\" + NL);
+        b.append("    python3 /root/agy-ofm/agy-plugin-bootstrap.py \\" + NL);
+        b.append("    >>/root/agy-ofm/plugins.log 2>&1 &" + NL);
+        b.append("fi" + NL + NL);
         b.append("exec /usr/local/bin/language_server \\" + NL);
         b.append("  --standalone \\" + NL);
         b.append("  --override_ide_name antigravity --subclient_type hub \\" + NL);
