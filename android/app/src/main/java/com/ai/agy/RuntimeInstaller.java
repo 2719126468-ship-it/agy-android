@@ -409,7 +409,20 @@ public final class RuntimeInstaller {
             Log.i(TAG, "removed stale " + oldPlugins);
         }
         for (String asset : extras) {
-            if (!hasAsset(ctx, asset)) {
+            // aapt2 会把 assets 里以 .gz 结尾的名字改写成去掉 .gz 的名字，
+            // 并且**顺手把内容 gunzip 掉**。实测 r36：
+            //   assets/agy-plugins.tar.gz -> assets/agy-plugins.tar（54MB，stored）
+            //   assets/agy-skills.tar.gz  -> assets/agy-skills.tar（5.3MB）
+            // 所以按原名 open 必然 FileNotFound，插件和技能一个都装不上。
+            // rootfs.img 用的是"改后缀骗 aapt2"的老办法（内容仍是 gzip），
+            // 这里没法照抄：aapt 只对 .gz 结尾做这件事，叫 .img 也一样会解压？
+            // —— 不会，aapt2 只处理 .gz，所以 rootfs.img 保持 gzip 流。
+            // 对这两个包的处理：先探原名，再探去后缀名，并且按魔数判断是否还是 gzip。
+            String actual = null;
+            for (String cand : new String[]{asset, asset.substring(0, asset.length() - 3)}) {
+                if (hasAsset(ctx, cand)) { actual = cand; break; }
+            }
+            if (actual == null) {
                 Log.w(TAG, "extras missing: " + asset);
                 continue;
             }
@@ -417,16 +430,31 @@ public final class RuntimeInstaller {
             try {
                 p.on("正在安装 " + (asset.contains("skill") ? "技能与规则" : "插件") + "…");
                 int n = 0;
-                try (InputStream raw = ctx.getAssets().open(asset);
-                     InputStream gz = new GZIPInputStream(raw, 1 << 16)) {
+                InputStream raw = ctx.getAssets().open(actual);
+                InputStream body;
+                // 魔数 1f 8b = 还是 gzip；否则 aapt2 已经帮我们解过了，直接当 tar 读
+                java.io.PushbackInputStream pb = new java.io.PushbackInputStream(raw, 2);
+                int b0 = pb.read(), b1 = pb.read();
+                if (b1 >= 0) pb.unread(b1);
+                if (b0 >= 0) pb.unread(b0);
+                if (b0 == 0x1f && b1 == 0x8b) {
+                    body = new GZIPInputStream(pb, 1 << 16);
+                    Log.i(TAG, "extras " + actual + " is gzip");
+                } else {
+                    body = pb;
+                    Log.i(TAG, "extras " + actual + " is raw tar (aapt2 gunzipped it)");
+                }
+                try {
                     TarExtractor ex = new TarExtractor(target);
                     byte[] buf = new byte[1 << 16];
                     int r;
-                    while ((r = gz.read(buf)) > 0) {
+                    while ((r = body.read(buf)) > 0) {
                         ex.write(buf, 0, r);
                         n += r;
                     }
                     ex.finish();
+                } finally {
+                    body.close();
                 }
                 Log.i(TAG, "extras " + asset + " -> "
                         + (n >> 20) + "MB in " + (System.currentTimeMillis() - t0) + "ms");
